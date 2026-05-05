@@ -346,6 +346,10 @@ pub fn run_engine(
 /// - Claude: `-d --output-format json --model X --effort Y -p <prompt>` — usage parsed from JSON
 /// - Gemini: `--model X -p <prompt>` — usage parsed best-effort from stdout
 /// - Aider: `--yes-always --no-git --model X --message <prompt>` — usage parsed best-effort from stdout
+///
+/// Automatically retries up to `MAX_RATE_LIMIT_RETRIES` times when a Claude 429 rate-limit
+/// response is detected. Parses the "resets H:MMam/pm" time from the error to compute an
+/// accurate sleep duration; falls back to 60 minutes if parsing fails.
 pub fn run_engine_full(
     project_path: &Path,
     prompt: &str,
@@ -365,161 +369,241 @@ pub fn run_engine_full(
         info!("AI prompt:\n{}", prompt);
     }
 
-    let start = Instant::now();
-    let mut args: Vec<String> = invocation.base_args.clone();
+    const MAX_RATE_LIMIT_RETRIES: u32 = 2;
+    let mut rate_limit_attempts = 0u32;
 
-    // Engine-specific argument building
-    match invocation.engine_kind {
-        EngineKind::Claude => {
-            if skip_permissions {
-                args.push("--dangerously-skip-permissions".to_string());
-            }
-            // Disable the user's global MCP servers (e.g. chrome-devtools-mcp).
-            // Without this, Claude auto-loads them and can decide to open a
-            // browser to "test" API code, which has no value for reparo's
-            // automated fix/test-generation flows and slows things down.
-            args.push("--strict-mcp-config".to_string());
-            // Add model and effort
-            if let Some(ref model) = invocation.model {
-                args.extend(["--model".to_string(), model.clone()]);
-            }
-            if let Some(ref effort) = invocation.effort {
-                args.extend(["--effort".to_string(), effort.clone()]);
-            }
-            // US-081: resume an existing session if one was provided. Claude
-            // CLI accepts `--resume <session_id>`. The session id is captured
-            // from previous invocations' JSON output (`session_id` field).
-            if let Some(ref sid) = invocation.session_id {
-                args.extend(["--resume".to_string(), sid.clone()]);
-                tracing::info!("Resuming Claude session {}", sid);
-            }
-        }
-        EngineKind::Gemini => {
-            if let Some(ref model) = invocation.model {
-                args.extend(["--model".to_string(), model.clone()]);
-            }
-        }
-        EngineKind::Aider => {
-            if let Some(ref model) = invocation.model {
-                args.extend(["--model".to_string(), model.clone()]);
-            }
-        }
-    }
+    loop {
+        let mut args: Vec<String> = invocation.base_args.clone();
 
-    // Lean / per-task extras (e.g. --bare, --tools Read,Edit,Write).
-    args.extend(invocation.extra_args.iter().cloned());
-
-    // Add prompt via flag or prepare for stdin
-    if !invocation.prompt_via_stdin {
-        args.extend([invocation.prompt_flag.clone(), prompt.to_string()]);
-    }
-
-    let mut cmd = Command::new(&invocation.command);
-    cmd.current_dir(project_path)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    if invocation.prompt_via_stdin {
-        cmd.stdin(std::process::Stdio::piped());
-    }
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!(
-            "Failed to spawn '{}' CLI. Is it installed and in PATH?",
-            invocation.command
-        ))?;
-
-    // If prompt goes via stdin, write it
-    if invocation.prompt_via_stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(prompt.as_bytes());
-            // Drop stdin to close it and signal EOF
-        }
-    }
-
-    // Wait with timeout
-    let timeout = Duration::from_secs(timeout_secs);
-    let result = wait_with_timeout(&mut child, timeout, &invocation.engine_kind.to_string());
-
-    match result {
-        WaitResult::Completed(output) => {
-            let elapsed = start.elapsed().as_secs();
-            let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-            if !output.status.success() {
-                warn!("{} exited with status: {} ({}s)", invocation.engine_kind, output.status, elapsed);
-                if !stderr.is_empty() {
-                    warn!("{} stderr: {}", invocation.engine_kind, stderr);
+        // Engine-specific argument building
+        match invocation.engine_kind {
+            EngineKind::Claude => {
+                if skip_permissions {
+                    args.push("--dangerously-skip-permissions".to_string());
                 }
-                // Quick failure (< 10s) = CLI error
-                if elapsed < 10 {
-                    let error_detail = if !stderr.is_empty() {
-                        stderr.clone()
-                    } else if !raw_stdout.is_empty() {
-                        truncate_str(&raw_stdout, 500)
-                    } else {
-                        format!("exit status: {} (no output)", output.status)
-                    };
-                    bail!(
-                        "{} CLI failed immediately ({}s): {}",
-                        invocation.engine_kind, elapsed, error_detail
-                    );
+                // Disable the user's global MCP servers (e.g. chrome-devtools-mcp).
+                // Without this, Claude auto-loads them and can decide to open a
+                // browser to "test" API code, which has no value for reparo's
+                // automated fix/test-generation flows and slows things down.
+                args.push("--strict-mcp-config".to_string());
+                // Add model and effort
+                if let Some(ref model) = invocation.model {
+                    args.extend(["--model".to_string(), model.clone()]);
                 }
-                // Longer runs that exit non-zero may have done partial work
-                warn!(
-                    "{} exited non-zero after {}s — checking for changes anyway",
-                    invocation.engine_kind, elapsed
-                );
-            } else {
-                info!("{} completed in {}s", invocation.engine_kind, elapsed);
+                if let Some(ref effort) = invocation.effort {
+                    args.extend(["--effort".to_string(), effort.clone()]);
+                }
+                // US-081: resume an existing session if one was provided. Claude
+                // CLI accepts `--resume <session_id>`. The session id is captured
+                // from previous invocations' JSON output (`session_id` field).
+                if let Some(ref sid) = invocation.session_id {
+                    args.extend(["--resume".to_string(), sid.clone()]);
+                    tracing::info!("Resuming Claude session {}", sid);
+                }
             }
+            EngineKind::Gemini => {
+                if let Some(ref model) = invocation.model {
+                    args.extend(["--model".to_string(), model.clone()]);
+                }
+            }
+            EngineKind::Aider => {
+                if let Some(ref model) = invocation.model {
+                    args.extend(["--model".to_string(), model.clone()]);
+                }
+            }
+        }
 
-            // Engine-specific usage extraction. For Claude JSON mode, also replace
-            // the returned stdout with the `result` field so downstream callers
-            // see the same text they used to see under `--output-format text`.
-            let (final_stdout, usage, session_id) = match invocation.engine_kind {
-                EngineKind::Claude => {
-                    if let Some((result_text, u, sid)) = usage::parse_claude_json_full(&raw_stdout) {
-                        tracing::debug!(
-                            "claude JSON parse ok: in={} out={} cache_read={} cache_create={} session={:?}",
-                            u.input, u.output, u.cache_read, u.cache_creation, sid
-                        );
-                        (result_text, Some(u), sid)
-                    } else {
-                        // Non-JSON output (older CLI, `--output-format text`, or test stubs).
-                        tracing::warn!(
-                            "claude stdout did not parse as JSON (first 200 chars): {:?}",
-                            raw_stdout.chars().take(200).collect::<String>()
-                        );
-                        (raw_stdout, None, None)
+        // Lean / per-task extras (e.g. --bare, --tools Read,Edit,Write).
+        args.extend(invocation.extra_args.iter().cloned());
+
+        // Add prompt via flag or prepare for stdin
+        if !invocation.prompt_via_stdin {
+            args.extend([invocation.prompt_flag.clone(), prompt.to_string()]);
+        }
+
+        let mut cmd = Command::new(&invocation.command);
+        cmd.current_dir(project_path)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        if invocation.prompt_via_stdin {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!(
+                "Failed to spawn '{}' CLI. Is it installed and in PATH?",
+                invocation.command
+            ))?;
+
+        // If prompt goes via stdin, write it
+        if invocation.prompt_via_stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(prompt.as_bytes());
+                // Drop stdin to close it and signal EOF
+            }
+        }
+
+        // Wait with timeout, measuring per-attempt elapsed time.
+        let attempt_start = Instant::now();
+        let timeout = Duration::from_secs(timeout_secs);
+        let result = wait_with_timeout(&mut child, timeout, &invocation.engine_kind.to_string());
+
+        match result {
+            WaitResult::Completed(output) => {
+                let elapsed = attempt_start.elapsed().as_secs();
+                let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+                if !output.status.success() {
+                    warn!("{} exited with status: {} ({}s)", invocation.engine_kind, output.status, elapsed);
+                    if !stderr.is_empty() {
+                        warn!("{} stderr: {}", invocation.engine_kind, stderr);
                     }
-                }
-                EngineKind::Gemini => {
-                    let u = usage::parse_gemini_usage(&raw_stdout);
-                    (raw_stdout, u, None)
-                }
-                EngineKind::Aider => {
-                    let u = usage::parse_aider_usage(&raw_stdout);
-                    (raw_stdout, u, None)
-                }
-            };
 
-            Ok(EngineOutput { stdout: final_stdout, usage, session_id })
-        }
-        WaitResult::TimedOut => {
-            let _ = child.kill();
-            let _ = child.wait(); // reap zombie
-            let elapsed = start.elapsed().as_secs();
-            bail!(
-                "{} timed out after {}s (limit: {}s). The process was killed.",
-                invocation.engine_kind, elapsed, timeout_secs
-            );
+                    // Detect Claude API 429 rate limit before the generic error path.
+                    // Claude CLI exits non-zero immediately with a message like:
+                    //   "You've hit your limit · resets 1:20am (Europe/Madrid)"
+                    let combined = format!("{}{}", stderr, raw_stdout);
+                    if is_rate_limited(&combined) {
+                        if rate_limit_attempts < MAX_RATE_LIMIT_RETRIES {
+                            rate_limit_attempts += 1;
+                            let wait_secs = parse_rate_limit_reset_secs(&combined)
+                                .unwrap_or(3600); // 1-hour fallback
+                            warn!(
+                                "Claude API rate limited (attempt {}/{}). \
+                                 Waiting {}s (~{}min) until quota resets, then retrying...",
+                                rate_limit_attempts, MAX_RATE_LIMIT_RETRIES,
+                                wait_secs, wait_secs / 60,
+                            );
+                            std::thread::sleep(Duration::from_secs(wait_secs));
+                            info!("Rate limit wait complete, retrying {} call...", invocation.engine_kind);
+                            continue; // restart the loop, re-spawn the process
+                        } else {
+                            bail!(
+                                "Claude API rate limited — exhausted {} retries. \
+                                 Re-run Reparo after the quota resets.",
+                                MAX_RATE_LIMIT_RETRIES
+                            );
+                        }
+                    }
+
+                    // Quick failure (< 10s) = CLI error (auth, bad args, etc.)
+                    if elapsed < 10 {
+                        let error_detail = if !stderr.is_empty() {
+                            stderr.clone()
+                        } else if !raw_stdout.is_empty() {
+                            truncate_str(&raw_stdout, 500)
+                        } else {
+                            format!("exit status: {} (no output)", output.status)
+                        };
+                        bail!(
+                            "{} CLI failed immediately ({}s): {}",
+                            invocation.engine_kind, elapsed, error_detail
+                        );
+                    }
+                    // Longer runs that exit non-zero may have done partial work
+                    warn!(
+                        "{} exited non-zero after {}s — checking for changes anyway",
+                        invocation.engine_kind, elapsed
+                    );
+                } else {
+                    info!("{} completed in {}s", invocation.engine_kind, elapsed);
+                }
+
+                // Engine-specific usage extraction. For Claude JSON mode, also replace
+                // the returned stdout with the `result` field so downstream callers
+                // see the same text they used to see under `--output-format text`.
+                let (final_stdout, usage, session_id) = match invocation.engine_kind {
+                    EngineKind::Claude => {
+                        if let Some((result_text, u, sid)) = usage::parse_claude_json_full(&raw_stdout) {
+                            tracing::debug!(
+                                "claude JSON parse ok: in={} out={} cache_read={} cache_create={} session={:?}",
+                                u.input, u.output, u.cache_read, u.cache_creation, sid
+                            );
+                            (result_text, Some(u), sid)
+                        } else {
+                            // Non-JSON output (older CLI, `--output-format text`, or test stubs).
+                            tracing::warn!(
+                                "claude stdout did not parse as JSON (first 200 chars): {:?}",
+                                raw_stdout.chars().take(200).collect::<String>()
+                            );
+                            (raw_stdout, None, None)
+                        }
+                    }
+                    EngineKind::Gemini => {
+                        let u = usage::parse_gemini_usage(&raw_stdout);
+                        (raw_stdout, u, None)
+                    }
+                    EngineKind::Aider => {
+                        let u = usage::parse_aider_usage(&raw_stdout);
+                        (raw_stdout, u, None)
+                    }
+                };
+
+                return Ok(EngineOutput { stdout: final_stdout, usage, session_id });
+            }
+            WaitResult::TimedOut => {
+                let _ = child.kill();
+                let _ = child.wait(); // reap zombie
+                let elapsed = attempt_start.elapsed().as_secs();
+                bail!(
+                    "{} timed out after {}s (limit: {}s). The process was killed.",
+                    invocation.engine_kind, elapsed, timeout_secs
+                );
+            }
         }
     }
+}
+
+/// Detect a Claude API 429 rate-limit response in combined stderr+stdout.
+fn is_rate_limited(output: &str) -> bool {
+    output.contains("429")
+        || output.contains("hit your limit")
+        || output.contains("You've hit your limit")
+        || output.to_lowercase().contains("rate limit")
+}
+
+/// Parse "resets H:MMam" or "resets H:MMpm" from a Claude rate-limit message
+/// and return the number of seconds to sleep until the quota resets.
+///
+/// Uses the system's local clock and adds a 2-minute buffer. Returns `None`
+/// when the pattern is not found or parsing fails — callers should fall back
+/// to a 60-minute default.
+fn parse_rate_limit_reset_secs(output: &str) -> Option<u64> {
+    use chrono::{Local, Timelike};
+
+    // Match e.g. "resets 1:20am" or "resets 11:45pm"
+    let re = regex::Regex::new(r"resets (\d{1,2}):(\d{2})(am|pm)").ok()?;
+    let caps = re.captures(output)?;
+
+    let mut hour: u32 = caps[1].parse().ok()?;
+    let min: u32 = caps[2].parse().ok()?;
+    let ampm = &caps[3];
+
+    // Convert to 24-hour clock
+    match ampm {
+        "pm" if hour != 12 => hour += 12,
+        "am" if hour == 12 => hour = 0,
+        _ => {}
+    }
+
+    let now = Local::now();
+    let now_total_mins = now.hour() * 60 + now.minute();
+    let reset_total_mins = hour * 60 + min;
+
+    let wait_mins = if reset_total_mins > now_total_mins {
+        reset_total_mins - now_total_mins
+    } else {
+        // Reset is past midnight relative to now
+        24 * 60 - now_total_mins + reset_total_mins
+    };
+
+    // 2-minute buffer so we don't wake up a few seconds early
+    Some((wait_mins as u64 + 2) * 60)
 }
 
 /// UTF-8-safe string truncation.
@@ -880,5 +964,50 @@ mod tests {
         let config = EngineRoutingConfig::default();
         assert!(config.engines.contains_key("claude"));
         assert!(config.routing.tier1.is_some());
+    }
+
+    #[test]
+    fn test_is_rate_limited_detects_429_message() {
+        assert!(is_rate_limited("You've hit your limit · resets 1:20am (Europe/Madrid)"));
+        assert!(is_rate_limited("api_error_status:429"));
+        assert!(is_rate_limited("rate limit exceeded"));
+        assert!(!is_rate_limited("Everything is fine"));
+        assert!(!is_rate_limited("exit status: 1 (no output)"));
+    }
+
+    #[test]
+    fn test_parse_rate_limit_reset_secs_am() {
+        // "resets 1:20am" — should parse hours=1, min=20 correctly
+        let output = "You've hit your limit · resets 1:20am (Europe/Madrid)";
+        let secs = parse_rate_limit_reset_secs(output);
+        // Should return Some duration (exact value depends on current local time)
+        assert!(secs.is_some());
+        // Must be at most 24h + 2min buffer
+        assert!(secs.unwrap() <= 24 * 3600 + 120);
+        // Must be at least the 2-minute buffer
+        assert!(secs.unwrap() >= 120);
+    }
+
+    #[test]
+    fn test_parse_rate_limit_reset_secs_pm() {
+        let output = "resets 11:45pm";
+        let secs = parse_rate_limit_reset_secs(output);
+        assert!(secs.is_some());
+        assert!(secs.unwrap() <= 24 * 3600 + 120);
+    }
+
+    #[test]
+    fn test_parse_rate_limit_reset_secs_noon_midnight() {
+        // 12:00pm = noon (12), 12:00am = midnight (0)
+        let pm = parse_rate_limit_reset_secs("resets 12:00pm");
+        assert!(pm.is_some());
+        let am = parse_rate_limit_reset_secs("resets 12:00am");
+        assert!(am.is_some());
+    }
+
+    #[test]
+    fn test_parse_rate_limit_reset_secs_no_match() {
+        assert!(parse_rate_limit_reset_secs("no time here").is_none());
+        assert!(parse_rate_limit_reset_secs("resets tomorrow").is_none());
     }
 }
