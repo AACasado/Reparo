@@ -126,6 +126,17 @@ pub struct Config {
     #[arg(long, default_value = "false")]
     pub skip_overlap: bool,
 
+    /// Reference branch to compare the current branch against at end-of-run
+    /// (Step 6). Typically `main`. Can also be set via `sonar.reference_branch`
+    /// in `reparo.yaml`. When unset, Step 6 is skipped with a warning.
+    #[arg(long, env = "REPARO_REFERENCE_BRANCH")]
+    pub reference_branch: Option<String>,
+
+    /// Skip the end-of-run reference branch comparison (Step 6) even when
+    /// `--reference-branch` / `sonar.reference_branch` is set.
+    #[arg(long, default_value = "false")]
+    pub skip_reference_comparison: bool,
+
     /// Include issues found in test code (`scopes=TEST` in the SonarQube API).
     ///
     /// By default reparo only processes `MAIN` scope issues — the same set
@@ -282,8 +293,11 @@ pub struct Config {
     /// just in rescans. Batching lets several waves accumulate before we pay
     /// that cost — the trade-off is that "still reported by Sonar" issues
     /// from wave K are only requeued for sequential retry when wave K+N runs
-    /// its scan. Default 1 (every wave). Set to 3-5 for large projects.
-    #[arg(long, env = "REPARO_WAVE_SCAN_BATCH", default_value = "1")]
+    /// its scan. Default 3 — a per-wave scan costs ~20-30 s and modern wave
+    /// sizes typically commit 1-2 fixes per wave, so scanning every wave
+    /// burned more wall time than the work itself. Override to 1 if you
+    /// need per-wave verification, or 5+ for huge projects.
+    #[arg(long, env = "REPARO_WAVE_SCAN_BATCH", default_value = "3")]
     pub wave_scan_batch: u32,
 
     /// Use a lean Claude invocation for per-fix tasks: pass `--bare`
@@ -424,9 +438,13 @@ pub struct Config {
     #[arg(skip = true)]
     pub skip_clean_when_safe: bool,
 
-    /// Wave-sharding conflict depth: 0 = same file, 1 = same parent dir.
-    /// Populated from YAML.
-    #[arg(skip = 1usize)]
+    /// Wave-sharding conflict depth: 0 = same file (default), 1 = same parent dir.
+    /// File-level (0) is the safest parallelism: distinct files never produce
+    /// overlapping diffs. Package-level (1) was the historical default but
+    /// starves parallelism when the tail of a run is dominated by issues in
+    /// one package — workers idle while a single worker drains the package
+    /// serially. Populated from YAML.
+    #[arg(skip = 0usize)]
     pub wave_grouping_depth: usize,
 
     /// Rules to skip as NeedsReview. Populated from YAML.
@@ -485,6 +503,12 @@ pub struct ValidatedConfig {
     pub min_file_branch_coverage: f64,
     /// Skip the test overlap detection phase
     pub skip_overlap: bool,
+    /// Reference branch (typically `main`) compared against the current branch
+    /// at end-of-run. None → Step 6 skipped.
+    pub reference_branch: Option<String>,
+    /// Skip the end-of-run reference branch comparison even when
+    /// `reference_branch` is set.
+    pub skip_reference_comparison: bool,
     /// Also process issues in test code (scopes=TEST in SonarQube). Default
     /// is MAIN-only, matching the SonarQube web UI's default issue view.
     pub include_test_issues: bool,
@@ -622,6 +646,11 @@ pub struct ValidatedConfig {
     /// step is pure overhead — incremental compile is correct from a cold
     /// state. Skipping it saves ~1.5-2 s per issue × N issues per worker.
     pub fresh_worktree: bool,
+    /// Sonar scanner property overrides loaded from `sonar-properties.yaml`
+    /// (sibling of `reparo.yaml`). Each `(key, value)` is passed to the scanner
+    /// invocation as `-Dkey=value`. YAML wins over the on-disk
+    /// `sonar-project.properties` because scanner CLI `-D` args take precedence.
+    pub scanner_properties: Vec<(String, String)>,
 }
 
 /// Resolved documentation configuration for runtime use.
@@ -835,8 +864,9 @@ impl TierSpec {
 
 /// Resolved test-generation tiers: one `TierSpec` per complexity band.
 ///
-/// Defaults use haiku for trivial chunks and escalate through sonnet to opus
-/// for the most complex methods.
+/// Defaults use haiku for trivial chunks and escalate through sonnet for the
+/// most complex methods. Opus is never picked at initial classification — it
+/// only enters via the fix_loop retry ladder after sonnet has failed.
 #[derive(Debug, Clone)]
 pub struct TestGenTiers {
     pub trivial: TierSpec,
@@ -853,7 +883,7 @@ impl Default for TestGenTiers {
             low:      TierSpec::new("sonnet", "low"),
             medium:   TierSpec::new("sonnet", "medium"),
             high:     TierSpec::new("sonnet", "high"),
-            complex:  TierSpec::new("opus", "high"),
+            complex:  TierSpec::new("sonnet", "high"),
         }
     }
 }
@@ -915,6 +945,17 @@ impl Config {
         if let Some(ref yaml) = yaml_config {
             crate::yaml_config::merge_yaml_into_config(&mut self, yaml);
         }
+
+        // -- load sonar-properties.yaml overlay (sibling of reparo.yaml) --
+        let reparo_yaml_dir: PathBuf = match self.config.as_deref() {
+            Some(p) => std::path::Path::new(p)
+                .parent()
+                .map(|x| x.to_path_buf())
+                .unwrap_or_else(|| path.clone()),
+            None => path.clone(),
+        };
+        let scanner_properties =
+            crate::yaml_config::load_scanner_properties(&reparo_yaml_dir);
 
         // -- sonar project id (checked after YAML merge) --
         if self.sonar_project_id.is_empty() {
@@ -1020,6 +1061,8 @@ impl Config {
             min_branch_coverage: if self.skip_coverage { 0.0 } else { self.min_branch_coverage },
             min_file_branch_coverage: if self.skip_coverage { 0.0 } else { self.min_file_branch_coverage },
             skip_overlap: self.skip_overlap,
+            reference_branch: self.reference_branch.clone(),
+            skip_reference_comparison: self.skip_reference_comparison,
             include_test_issues: self.include_test_issues,
             sonar_exclusions: self.sonar_exclusions.clone(),
             skip_coverage: self.skip_coverage,
@@ -1085,6 +1128,7 @@ impl Config {
             rule_blocklist: self.rule_blocklist,
             hard_case_blocklist: self.hard_case_blocklist,
             fresh_worktree: false,
+            scanner_properties,
         };
 
         // Validate that all routed engines are available
@@ -1353,6 +1397,8 @@ mod tests {
             min_branch_coverage: 0.0,
             min_file_branch_coverage: 0.0,
             skip_overlap: false,
+            reference_branch: None,
+            skip_reference_comparison: false,
             include_test_issues: false,
             sonar_exclusions: vec![],
             skip_coverage: false,
@@ -1375,7 +1421,7 @@ mod tests {
             skip_final_validation: false,
             skip_targeted_tests: false,
             rescan_batch_size: 1,
-            wave_scan_batch: 1,
+            wave_scan_batch: 3,
             no_lean_ai: false,
             final_validation_attempts: 5,
             skip_dedup: false,
@@ -1403,7 +1449,7 @@ mod tests {
             risk_assessment: RiskAssessmentConfig::default(),
             parallel: 1,
             skip_clean_when_safe: true,
-            wave_grouping_depth: 1,
+            wave_grouping_depth: 0,
             rule_blocklist: Vec::new(),
             hard_case_blocklist: Vec::new(),
         }

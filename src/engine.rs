@@ -80,9 +80,12 @@ pub struct RoutingConfig {
     pub tier1: Option<TierRouting>,
     /// Medium tasks (sonnet-equivalent): moderate refactoring
     pub tier2: Option<TierRouting>,
-    /// Complex tasks (opus high): significant logic changes
+    /// Complex tasks (sonnet:high): significant logic changes. Initial
+    /// classification ceiling — opus only enters via the fix_loop retry ladder.
     pub tier3: Option<TierRouting>,
-    /// Very complex tasks (opus max): deep refactoring, high cognitive complexity
+    /// Very complex tasks (sonnet:high): deep refactoring, high cognitive
+    /// complexity. Unreachable from initial classification today; kept for
+    /// users who explicitly opt into a custom-routed escalation tier.
     pub tier4: Option<TierRouting>,
 }
 
@@ -179,13 +182,13 @@ pub fn default_routing() -> RoutingConfig {
         }),
         tier3: Some(TierRouting {
             engine: "claude".to_string(),
-            model: Some("opus".to_string()),
+            model: Some("sonnet".to_string()),
             effort: Some("high".to_string()),
         }),
         tier4: Some(TierRouting {
             engine: "claude".to_string(),
-            model: Some("opus".to_string()),
-            effort: Some("max".to_string()),
+            model: Some("sonnet".to_string()),
+            effort: Some("high".to_string()),
         }),
     }
 }

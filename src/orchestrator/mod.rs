@@ -85,6 +85,10 @@ pub struct Orchestrator {
     /// understanding remains valid.
     pub(crate) session_map:
         Arc<std::sync::Mutex<std::collections::HashMap<String, SessionEntry>>>,
+    /// Set by Step 6 (reference branch comparison) when current branch
+    /// regresses against the reference. Causes `print_summary` to escalate
+    /// the exit code to `2` so CI surfaces the regression.
+    pub(crate) reference_regression: std::sync::atomic::AtomicBool,
 }
 
 /// Live Claude session associated with a single source file.
@@ -167,6 +171,7 @@ impl Orchestrator {
             needs_clean: std::sync::atomic::AtomicBool::new(true),
             fix_failure_memory: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             session_map: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            reference_regression: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -209,6 +214,7 @@ impl Orchestrator {
             needs_clean: std::sync::atomic::AtomicBool::new(true),
             fix_failure_memory,
             session_map,
+            reference_regression: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -755,6 +761,13 @@ impl Orchestrator {
                             break;
                         }
                         Ok((false, output)) => {
+                            if is_no_tests_output(&output) {
+                                warn!(
+                                    "✓ Preflight: no tests present in this module — coverage boost will generate them. Skipping preflight test gate."
+                                );
+                                succeeded = true;
+                                break;
+                            }
                             last_failure = Some(output);
                             if attempt < PREFLIGHT_MAX_ATTEMPTS {
                                 warn!(
@@ -1476,10 +1489,11 @@ impl Orchestrator {
                 total_fixed, total_failed
             );
 
+            let remaining = self.total_issues_found.saturating_sub(total_fixed);
             self.exec_phase_finish(
                 fix_loop_phase,
                 ItemStatus::Completed,
-                Some(total_fixed as f64),
+                Some(remaining as f64),
                 Some(&format!("parallel: {} fixed, {} failed", total_fixed, total_failed)),
             );
 
@@ -1521,10 +1535,11 @@ impl Orchestrator {
             let wp_fixed = self.results.iter().filter(|r| matches!(r.status, FixStatus::Fixed)).count();
             let wp_failed = self.results.iter().filter(|r| !matches!(r.status, FixStatus::Fixed | FixStatus::Skipped(_) | FixStatus::RiskSkipped(_))).count();
             info!("Wave-parallel complete: {} fixed, {} failed/review", wp_fixed, wp_failed);
+            let wp_remaining = self.total_issues_found.saturating_sub(wp_fixed);
             self.exec_phase_finish(
                 fix_loop_phase,
                 ItemStatus::Completed,
-                Some(wp_fixed as f64),
+                Some(wp_remaining as f64),
                 Some(&format!("wave-parallel: {} fixed, {} failed", wp_fixed, wp_failed)),
             );
         }
@@ -1770,11 +1785,12 @@ impl Orchestrator {
             total_fixed, total_failed
         );
 
-        // Close the fix_loop phase with the final fix count as the "after" metric
+        // Close the fix_loop phase: "after" = remaining issues so delta = issues fixed (negative = improvement)
+        let seq_remaining = self.total_issues_found.saturating_sub(total_fixed);
         self.exec_phase_finish(
             fix_loop_phase,
             ItemStatus::Completed,
-            Some(total_fixed as f64),
+            Some(seq_remaining as f64),
             Some(&format!("{} fixed, {} failed", total_fixed, total_failed)),
         );
         } // end if !wave_parallel
@@ -2062,6 +2078,10 @@ Apply the fix now."#,
             elapsed,
         );
 
+        // Step 6b: Reference branch comparison — append to REPORT.md and stdout
+        // before the report commit so the comparison ships in the same commit.
+        self.run_reference_comparison().await;
+
         // Commit report files to the fix branch
         let _ = git::add_all(&self.config.path);
         if git::has_staged_changes(&self.config.path).unwrap_or(false) {
@@ -2190,6 +2210,75 @@ Apply the fix now."#,
     /// Exit codes:
     /// - 0: all issues fixed successfully (or no issues found)
     /// - 2: partial success (some fixes, some failures)
+    /// Step 6b — Reference branch comparison.
+    ///
+    /// Best-effort: any failure (network, missing branch, Community Edition)
+    /// degrades to a warning and does not abort the run. On success, appends a
+    /// `## Reference branch comparison` section to `REPORT.md`, prints a
+    /// summary, and sets `reference_regression` if the current branch is worse
+    /// than the reference on any QG / measure / severity dimension. The flag
+    /// escalates the final exit code to `2`.
+    async fn run_reference_comparison(&self) {
+        if self.config.skip_reference_comparison {
+            info!("=== Step 6b: Reference branch comparison SKIPPED (--skip-reference-comparison) ===");
+            return;
+        }
+        let reference_branch = match self.config.reference_branch.as_deref() {
+            Some(b) if !b.is_empty() => b,
+            _ => {
+                warn!(
+                    "=== Step 6b: Reference branch comparison SKIPPED (no reference_branch configured; set sonar.reference_branch in reparo.yaml or pass --reference-branch) ==="
+                );
+                return;
+            }
+        };
+        info!("=== Step 6b: Reference branch comparison ===");
+        let cmp = match crate::comparison::run_comparison(
+            &self.client,
+            reference_branch,
+            &self.config.branch,
+        )
+        .await
+        {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("Reference branch comparison failed: {} — skipping", e);
+                return;
+            }
+        };
+
+        for line in crate::comparison::render_summary(&cmp).lines() {
+            info!("{}", line);
+        }
+
+        let report_path = self.config.path.join("REPORT.md");
+        let section = crate::comparison::render_markdown(&cmp);
+        let appended = match std::fs::read_to_string(&report_path) {
+            Ok(existing) => {
+                let sep = if existing.ends_with('\n') { "\n" } else { "\n\n" };
+                format!("{}{}{}", existing, sep, section)
+            }
+            Err(_) => section.clone(),
+        };
+        if let Err(e) = std::fs::write(&report_path, appended) {
+            warn!(
+                "Failed to append reference comparison to {}: {}",
+                report_path.display(),
+                e
+            );
+        }
+
+        if cmp.has_regressions() {
+            self.reference_regression
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            warn!(
+                "Reference branch comparison detected {} regression(s) — exit code will be escalated",
+                cmp.regressions.len()
+            );
+        }
+    }
+
     fn print_summary(&self, elapsed: u64) -> i32 {
         let total = self.results.len();
         let fixed = self.results.iter().filter(|r| matches!(r.status, FixStatus::Fixed)).count();
@@ -2223,12 +2312,23 @@ Apply the fix now."#,
         }
 
         // Determine exit code
-        if total == 0 || fixed == total {
+        let base = if total == 0 || fixed == total {
             0 // all good
         } else if fixed > 0 {
             2 // partial success
         } else {
             2 // all failed but not a config error
+        };
+        // Escalate to 2 when the reference branch comparison flagged a
+        // regression, even if every queued issue was fixed.
+        if self
+            .reference_regression
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && base == 0
+        {
+            warn!("Reference branch comparison flagged regressions — exit code escalated to 2");
+            return 2;
         }
+        base
     }
 }

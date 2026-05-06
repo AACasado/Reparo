@@ -65,6 +65,9 @@ main.rs → Config::validate() → Orchestrator::run()
     append_changelog [report.rs]
     checkout base branch [git.rs]
   Step 5: generate_report() [report.rs]
+  Step 6: reference branch comparison — diff QG / measures / severity counts
+          between current branch and `sonar.reference_branch`, append section
+          to REPORT.md, escalate exit code to 2 on regression [comparison.rs]
 ```
 
 ## Key Design Decisions
@@ -74,6 +77,7 @@ main.rs → Config::validate() → Orchestrator::run()
 - **Idempotency**: If a branch `fix/sonar-<key>` already exists, the issue is skipped.
 - **Batch mode**: `--batch-size N` groups N fixes into one PR. `--batch-size 0` = all in one PR.
 - **Commands in YAML** (`commands.build`, `commands.test`, etc.) are executed directly via `sh -c`, never through an LLM.
+- **Scanner property overlay**: `sonar-properties.yaml` (or `.yml`) placed alongside `reparo.yaml` is loaded by `yaml_config::load_scanner_properties` and threaded onto `ValidatedConfig.scanner_properties`. `SonarClient::run_scanner` appends each entry as `-Dkey=value` after the core args, so YAML wins over `sonar-project.properties`. Reserved keys (`sonar.projectKey`, `sonar.host.url`, `sonar.token`, `sonar.login`, `sonar.branch.name`) are skipped with a warning. Missing or malformed file → warn + continue (overlay is optional).
 
 **Linter output format** (`commands.lint_format`): one of `"clippy"`, `"eslint"`, `"ruff"`, or `"auto"` (default). Auto-detection inspects the `commands.lint` string — set the format explicitly for linters Reparo can't infer. Supported parsers live in `src/linter/`.
 
@@ -134,6 +138,7 @@ Every optional step can be enabled or disabled via CLI flags and/or YAML configu
 | Pre-push rebase | `--skip-rebase` | `execution.auto_rebase: false` | enabled | Rebase onto latest base before push, AI-resolves conflicts |
 | Local linter scan | `--skip-linter-scan` | `execution.linter_scan: false` | enabled when `commands.lint` is set | Runs `commands.lint`, parses output per `commands.lint_format` (clippy / eslint / ruff; `auto` detects from command), and folds findings into the fix queue alongside SonarQube issues. Rules carry a `lint:<format>:<rule>` key. `--linter-autofix` runs the linter's native `--fix` first. `--max-linter-findings N` caps the queue (default 200). |
 | PR creation | `--no-pr` | — | enabled | Create PR via `gh` |
+| Reference branch comparison | `--skip-reference-comparison` | `execution.reference_comparison: false` | enabled when `sonar.reference_branch` (or `--reference-branch`) is set | Diff QG / measures (`bugs`, `vulnerabilities`, `code_smells`, `security_hotspots`, `coverage`, `duplicated_lines_density`) / severity counts between current branch and reference. Appends section to REPORT.md. Regression escalates exit code to 2. Skips with warn on Community Edition or when reference branch is not analyzed in Sonar. |
 | WIP working tree | `--allow-wip` (env `REPARO_ALLOW_WIP`) | — | disabled (clean tree required) | Stage pending changes at startup; they are folded into the first commit Reparo creates |
 
 **Priority**: CLI flags > ENV vars > YAML > defaults.

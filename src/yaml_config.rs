@@ -59,6 +59,9 @@ pub struct SonarYaml {
     /// declared in the project's `sonar-project.properties`.
     #[serde(default)]
     pub exclusions: Vec<String>,
+    /// Reference branch (typically `main`) compared against the current branch
+    /// at end-of-run. Drives Step 6 — Reference branch comparison.
+    pub reference_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
@@ -139,6 +142,9 @@ pub struct ExecutionYaml {
     /// Enable the test overlap detection phase (Step 3a, advisory).
     /// Default: true. Set to false to skip.
     pub test_overlap: Option<bool>,
+    /// Enable the end-of-run reference branch comparison (Step 6).
+    /// Default: true. Set to false to skip even when `sonar.reference_branch` is set.
+    pub reference_comparison: Option<bool>,
     /// Enable the local linter discovery phase (Step 3d). When true,
     /// Reparo runs `commands.lint`, parses its output per `commands.lint_format`,
     /// and folds findings into the fix queue. Default: true.
@@ -230,6 +236,13 @@ pub struct CommandsYaml {
     /// coverage command's output. When None, Reparo auto-detects based on
     /// common patterns (Maven, Gradle, pytest, npm).
     pub tests_embedded_in_coverage: Option<bool>,
+    /// Glob patterns to discover source files when no coverage report can be
+    /// produced (e.g. project has no tests yet). Used as a bootstrap so the
+    /// coverage-boost phase can still generate tests for an empty module.
+    /// When unset, Reparo derives sensible defaults from the detected build
+    /// tool (Maven/Gradle → `src/main/java/**/*.java`, etc.).
+    #[serde(default)]
+    pub source_globs: Vec<String>,
 }
 
 /// Documentation quality standards configuration.
@@ -649,6 +662,10 @@ pub struct ProjectCommands {
     /// US-059: resolved flag indicating the coverage command already runs tests.
     /// Computed from YAML, CLI flag, or auto-detection heuristics.
     pub tests_embedded_in_coverage: bool,
+    /// Glob patterns to discover source files when no coverage report can be
+    /// produced (bootstrap for empty modules). Empty means "derive from the
+    /// detected build tool".
+    pub source_globs: Vec<String>,
 }
 
 impl ProjectCommands {
@@ -728,6 +745,100 @@ pub fn load_yaml_config(
         .with_context(|| format!("Failed to parse YAML config: {}", config_path.display()))?;
 
     Ok(Some(config))
+}
+
+/// Load scanner properties from `sonar-properties.yaml` (or `.yml`) located in
+/// the same directory as `reparo.yaml`. The file is a flat map of sonar
+/// property keys → scalar values (e.g. `sonar.sources: src`). Each entry is
+/// passed to the scanner as `-Dkey=value`. Missing file is silent; malformed
+/// file warns and returns empty so the run can proceed.
+pub fn load_scanner_properties(reparo_yaml_dir: &Path) -> Vec<(String, String)> {
+    let candidates = [
+        reparo_yaml_dir.join("sonar-properties.yaml"),
+        reparo_yaml_dir.join("sonar-properties.yml"),
+    ];
+    let path = match candidates.iter().find(|p| p.exists()) {
+        Some(p) => p,
+        None => {
+            warn!(
+                "sonar-properties.yaml not found in {} — skipping scanner property overlay",
+                reparo_yaml_dir.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Could not read {}: {} — skipping scanner property overlay", path.display(), e);
+            return Vec::new();
+        }
+    };
+    let interpolated = interpolate_env_vars(&raw);
+
+    let parsed: serde_yaml::Value = match serde_yaml::from_str(&interpolated) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("Failed to parse {}: {} — skipping scanner property overlay", path.display(), e);
+            return Vec::new();
+        }
+    };
+
+    let mapping = match parsed {
+        serde_yaml::Value::Mapping(m) => m,
+        serde_yaml::Value::Null => return Vec::new(),
+        _ => {
+            warn!(
+                "{} must be a flat map of sonar properties — skipping",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut out = Vec::with_capacity(mapping.len());
+    for (k, v) in mapping {
+        let key = match k {
+            serde_yaml::Value::String(s) => s,
+            other => {
+                warn!("Ignoring non-string key in {}: {:?}", path.display(), other);
+                continue;
+            }
+        };
+        let value = match v {
+            serde_yaml::Value::String(s) => s,
+            serde_yaml::Value::Bool(b) => b.to_string(),
+            serde_yaml::Value::Number(n) => n.to_string(),
+            serde_yaml::Value::Sequence(seq) => seq
+                .into_iter()
+                .filter_map(|item| match item {
+                    serde_yaml::Value::String(s) => Some(s),
+                    serde_yaml::Value::Bool(b) => Some(b.to_string()),
+                    serde_yaml::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            serde_yaml::Value::Null => String::new(),
+            other => {
+                warn!(
+                    "Ignoring unsupported value type for key '{}' in {}: {:?}",
+                    key,
+                    path.display(),
+                    other
+                );
+                continue;
+            }
+        };
+        out.push((key, value));
+    }
+    info!(
+        "Loaded {} scanner property override(s) from {}",
+        out.len(),
+        path.display()
+    );
+    out
 }
 
 /// Replace `${VAR}` patterns with environment variable values.
@@ -965,6 +1076,18 @@ pub fn merge_yaml_into_config(
             config.skip_overlap = true;
         }
     }
+    // reference_branch: only apply YAML when CLI/env didn't set it
+    if config.reference_branch.is_none() {
+        if let Some(ref v) = yaml.sonar.reference_branch {
+            config.reference_branch = Some(v.clone());
+        }
+    }
+    // reference_comparison: YAML can disable Step 6 (default: true)
+    if !config.skip_reference_comparison {
+        if let Some(false) = yaml.execution.reference_comparison {
+            config.skip_reference_comparison = true;
+        }
+    }
     // final_validation_attempts: only override if CLI is at default (5)
     if config.final_validation_attempts == 5 {
         if let Some(v) = yaml.execution.final_validation_attempts {
@@ -1178,6 +1301,7 @@ pub fn resolve_commands(
         coverage_report: base.coverage_report,
         test_compile: base.test_compile,
         tests_embedded_in_coverage,
+        source_globs: base.source_globs,
     }
 }
 
@@ -1565,6 +1689,76 @@ pub fn merge_personal_into_config(config: &mut crate::config::Config, personal: 
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn test_load_scanner_properties_missing_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let props = load_scanner_properties(tmp.path());
+        assert!(props.is_empty());
+    }
+
+    #[test]
+    fn test_load_scanner_properties_basic() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("sonar-properties.yaml"),
+            "sonar.sources: src\nsonar.tests: tests\nsonar.coverage.exclusions: \"**/generated/**\"\n",
+        )
+        .unwrap();
+        let props = load_scanner_properties(tmp.path());
+        assert_eq!(props.len(), 3);
+        assert!(props.contains(&("sonar.sources".to_string(), "src".to_string())));
+        assert!(props.contains(&("sonar.tests".to_string(), "tests".to_string())));
+        assert!(props.contains(&(
+            "sonar.coverage.exclusions".to_string(),
+            "**/generated/**".to_string()
+        )));
+    }
+
+    #[test]
+    fn test_load_scanner_properties_coerces_scalars_and_sequences() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("sonar-properties.yaml"),
+            "sonar.verbose: true\nsonar.scanner.metadataFilePath: 42\nsonar.exclusions:\n  - \"**/*.gen.ts\"\n  - \"**/vendor/**\"\n",
+        )
+        .unwrap();
+        let props = load_scanner_properties(tmp.path());
+        let map: HashMap<_, _> = props.into_iter().collect();
+        assert_eq!(map.get("sonar.verbose").map(String::as_str), Some("true"));
+        assert_eq!(
+            map.get("sonar.scanner.metadataFilePath").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            map.get("sonar.exclusions").map(String::as_str),
+            Some("**/*.gen.ts,**/vendor/**")
+        );
+    }
+
+    #[test]
+    fn test_load_scanner_properties_yml_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("sonar-properties.yml"),
+            "sonar.sources: lib\n",
+        )
+        .unwrap();
+        let props = load_scanner_properties(tmp.path());
+        assert_eq!(props, vec![("sonar.sources".to_string(), "lib".to_string())]);
+    }
+
+    #[test]
+    fn test_load_scanner_properties_malformed_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("sonar-properties.yaml"),
+            "this: is: not: valid: yaml: at: all\n  - {{",
+        )
+        .unwrap();
+        let props = load_scanner_properties(tmp.path());
+        assert!(props.is_empty());
+    }
 
     #[test]
     fn test_interpolate_env_vars() {

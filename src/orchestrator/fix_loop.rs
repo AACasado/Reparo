@@ -958,7 +958,7 @@ impl Orchestrator {
                             info!("Asking Claude to fix the build error...");
                             let repair_prompt = claude::build_fix_error_prompt(
                                 "build",
-                                &truncate(&output, 2000),
+                                &truncate_tail(&output, 3000),
                                 &file_path,
                                 &issue.message,
                             );
@@ -1067,16 +1067,14 @@ impl Orchestrator {
                                 // signal to act on. Parsing again at the final-
                                 // revert path is cheap (regex over the same buffer).
                                 let parsed_failures = parse_failing_tests(&output);
-                                let unparseable_failures = parsed_failures.is_empty();
                                 let mut repair_applied = false;
                                 if fix_attempt < max_fix_attempts
                                     && !repair_budget_exhausted
-                                    && !unparseable_failures
                                 {
                                     info!("Asking Claude to fix the test failure (without modifying tests)...");
                                     let repair_prompt = claude::build_fix_error_prompt(
                                         "test",
-                                        &truncate(&output, 1000),
+                                        &truncate_tail(&output, 4000),
                                         &file_path,
                                         &issue.message,
                                     );
@@ -1137,11 +1135,6 @@ impl Orchestrator {
                                         }
                                         Err(e) => warn!("Claude failed to fix tests: {}", e),
                                     }
-                                } else if unparseable_failures {
-                                    warn!(
-                                        "Skipping test-repair for {} — failing-test list could not be parsed from runner output (no signal to act on)",
-                                        issue.key
-                                    );
                                 } else if repair_budget_exhausted {
                                     warn!(
                                         "Skipping further test-repair attempts for {} — previous repair burned ≥80% of its budget (fast-fail)",
@@ -1247,19 +1240,15 @@ impl Orchestrator {
                     Ok((false, output)) => {
                         warn!("Tests fail after fix for {} (attempt {})", issue.key, fix_attempt);
 
-                        // Same fast-fail as the targeted-test branch: no parseable
-                        // failures → no signal for the LLM to act on.
                         let parsed_failures = parse_failing_tests(&output);
-                        let unparseable_failures = parsed_failures.is_empty();
 
                         if fix_attempt < max_fix_attempts
                             && !repair_budget_exhausted
-                            && !unparseable_failures
                         {
                             info!("Asking Claude to fix the test failure (without modifying tests)...");
                             let repair_prompt = claude::build_fix_error_prompt(
                                 "test",
-                                &truncate(&output, 1000),
+                                &truncate_tail(&output, 4000),
                                 &file_path,
                                 &issue.message,
                             );
@@ -1318,12 +1307,6 @@ impl Orchestrator {
                         }
 
                         // Final attempt or Claude failed — revert and give up
-                        if unparseable_failures {
-                            warn!(
-                                "Skipping full-suite test-repair for {} — failing-test list could not be parsed (no signal to act on)",
-                                issue.key
-                            );
-                        }
                         let failing_tests = parsed_failures;
                         let failure_analysis = analyze_test_failure(
                             &issue.rule,

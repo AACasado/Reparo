@@ -457,6 +457,59 @@ impl Orchestrator {
 
         // 5. Process waves sequentially; issues within each wave run in parallel.
         while let Some(mut wave) = pending_waves.pop_front() {
+            // Pre-filter: drop any issue whose (file, rule) pair already failed
+            // ≥ FAILURE_MEMORY_THRESHOLD times in this run. Without this, the
+            // wave-builder would spend slots on issues that the worker
+            // short-circuits the instant it enters `process_issue`, leaving
+            // 3-of-4 workers idle while the fourth waits on a real fix. We
+            // also walk the remaining queue and drop further duplicates so a
+            // single failure doesn't quietly burn N more wave slots before
+            // the failure-memory check fires N more times.
+            let (runnable_wave, blocked_wave) = partition_failure_memory_blocked(
+                wave,
+                &self.fix_failure_memory,
+                super::FAILURE_MEMORY_THRESHOLD,
+            );
+            for r in blocked_wave {
+                warn!("Pre-wave skip: {} ({})", r.issue_key, match &r.status {
+                    FixStatus::NeedsReview(reason) => reason.as_str(),
+                    _ => "blocked",
+                });
+                report::append_changelog(&self.config.path, &r);
+                self.results.push(r);
+            }
+            wave = runnable_wave;
+            // Drop the same (file, rule) pairs from queued future waves too.
+            // Without this, every subsequent wave would re-pop these and
+            // short-circuit them one at a time, wasting another N waves.
+            let mut total_pruned_future: usize = 0;
+            for future_wave in pending_waves.iter_mut() {
+                let original = std::mem::take(future_wave);
+                let (kept, dropped) = partition_failure_memory_blocked(
+                    original,
+                    &self.fix_failure_memory,
+                    super::FAILURE_MEMORY_THRESHOLD,
+                );
+                total_pruned_future += dropped.len();
+                for r in dropped {
+                    report::append_changelog(&self.config.path, &r);
+                    self.results.push(r);
+                }
+                *future_wave = kept;
+            }
+            // Sweep any waves that became empty after pruning.
+            pending_waves.retain(|w| !w.is_empty());
+            if total_pruned_future > 0 {
+                info!(
+                    "Pre-wave prune: dropped {} blocked issue(s) from queued waves",
+                    total_pruned_future
+                );
+            }
+            if wave.is_empty() {
+                // Whole wave was blocked; skip dispatch entirely.
+                wave_idx_counter += 1;
+                continue;
+            }
             // Adaptive sizing: if the dynamic cap is below this wave's size,
             // split the tail off and push it back to the front of the queue.
             // This makes "halve wave size after a bad bisect" transparent to
@@ -503,6 +556,11 @@ impl Orchestrator {
             // (S1118, S1488, etc.) the cross-test interaction risk is near
             // zero and the targeted tests already ran successfully.
             let mut wave_fixed_rules: Vec<String> = Vec::new();
+            // Issues that actually landed a commit. Only these need a
+            // post-wave Sonar verification — issues that returned NeedsReview
+            // / Failed / Skipped are trivially "still reported", so scanning
+            // them just wastes the ~20s scanner cost.
+            let mut wave_fixed_issues: Vec<Issue> = Vec::new();
             for (issue, result, commit_shas) in wave_results {
                 match &result.status {
                     FixStatus::Fixed => {
@@ -538,6 +596,7 @@ impl Orchestrator {
                                 );
                                 wave_fixed += 1;
                                 wave_fixed_rules.push(issue.rule.clone());
+                                wave_fixed_issues.push(issue.clone());
                             } else {
                                 warn!("No commits for {} could be applied", issue.key);
                             }
@@ -696,7 +755,12 @@ impl Orchestrator {
             // Skipped entirely when the wave was reverted above (sequential
             // fallback already does per-issue scans).
             if !post_wave_reverted && wave_fixed > 0 && self.config.scanner.is_some() {
-                pending_scan_issues.extend(wave.iter().cloned());
+                // Only the actually-fixed issues need verification. Pre-fix
+                // queueing the whole wave (including NeedsReview/Failed/
+                // Skipped slots) just inflated the scan size — those are
+                // trivially still reported by Sonar so the scan can't
+                // verify anything for them.
+                pending_scan_issues.extend(wave_fixed_issues.iter().cloned());
             }
 
             let is_last_wave = pending_waves.is_empty();
@@ -1403,12 +1467,29 @@ pub(super) fn group_issues_into_waves_with_hot(
     depth: usize,
     hot_files: &HashSet<String>,
 ) -> Vec<Vec<Issue>> {
-    // Stable sort: deterministic rules first, then the rest in input order.
+    // Stable sort: deterministic rules first, then fast-tier (haiku) issues,
+    // then HOT-FILE issues (front-loaded so they consume slot-1 of early
+    // waves while cold files fill slots 2-N), then the rest in input order.
+    //
+    // Why front-load hot files: a hot file with N issues can only place 1
+    // issue per wave (same-file constraint). If those N hot issues land at
+    // the *tail* of the run, the queue is dominated by them and N-1 workers
+    // sit idle for ~N waves while one worker drains the file. Front-loading
+    // pairs each hot issue with cold-file issues in the same wave, keeping
+    // all workers busy and pushing single-issue tail waves to near-zero.
+    //
+    // Fast-tier issues clustering together means wave-(d) constraint below
+    // can keep them in their own waves and the slow tier doesn't drag them
+    // along — a haiku that completes in 20 s shouldn't sit idle while a
+    // sonnet straggler finishes in 4 min.
     // (Rust's sort is stable, so equal-key entries keep their relative order.)
     let mut sorted: Vec<&Issue> = issues.iter().collect();
     sorted.sort_by_key(|i| {
-        // false < true, so negate: deterministic comes first.
-        !crate::orchestrator::deterministic::has_deterministic_fix(&i.rule)
+        // false < true, so each false-condition sorts earlier.
+        let det = !crate::orchestrator::deterministic::has_deterministic_fix(&i.rule);
+        let fast = !is_fast_tier_issue(i);
+        let hot = !hot_files.contains(&sonar::component_to_path(&i.component));
+        (det, fast, hot)
     });
 
     let mut waves: Vec<Vec<Issue>> = Vec::new();
@@ -1416,7 +1497,19 @@ pub(super) fn group_issues_into_waves_with_hot(
         let affinity = sonar::component_to_affinity_key(&issue.component, depth);
         let path = sonar::component_to_path(&issue.component);
         let is_hot = hot_files.contains(&path);
+        let issue_fast = is_fast_tier_issue(issue);
         let slot = waves.iter_mut().find(|w| {
+            // (d) tier bucketing — don't mix fast (haiku/deterministic) and
+            //     slow (sonnet/opus) issues in the same wave. The wave
+            //     barrier means fast issues sit idle waiting on the slowest
+            //     one to finish; segregating tiers turns fast waves into
+            //     fast waves (~30 s each) and lets slow waves run their
+            //     full course without blocking quick wins.
+            if let Some(first) = w.first() {
+                if is_fast_tier_issue(first) != issue_fast {
+                    return false;
+                }
+            }
             for i in w.iter() {
                 // (a) affinity bucket (file/package).
                 if sonar::component_to_affinity_key(&i.component, depth) == affinity {
@@ -1453,6 +1546,31 @@ pub(super) fn group_issues_into_waves_with_hot(
         }
     }
     waves
+}
+
+/// True when an issue routes to a fast tier (deterministic fix or
+/// haiku:* model). These complete in <60 s; mixing them with sonnet/opus
+/// issues in a single wave wastes parallelism on the wave barrier.
+fn is_fast_tier_issue(issue: &Issue) -> bool {
+    if crate::orchestrator::deterministic::has_deterministic_fix(&issue.rule) {
+        return true;
+    }
+    let affected_lines = match issue.text_range.as_ref() {
+        Some(r) => r.end_line.saturating_sub(r.start_line) + 1,
+        None => 1,
+    };
+    let effort_minutes = issue
+        .effort
+        .as_deref()
+        .and_then(sonar::parse_effort_minutes);
+    let tier = crate::claude::classify_issue_tier(
+        &issue.rule,
+        &issue.severity,
+        &issue.message,
+        affected_lines,
+        effort_minutes,
+    );
+    tier.model == "haiku"
 }
 
 /// Identify files with ≥ HOT_FILE_THRESHOLD issues in the candidate set.
@@ -1697,8 +1815,44 @@ mod tests {
         // Input order: complex first, then deterministic.
         let issues = vec![complex.clone(), trivial.clone()];
         let waves = group_issues_into_waves_with_hot(&issues, 0, &HashSet::new());
-        // Single wave (different files). Deterministic must appear first.
-        assert_eq!(waves.len(), 1);
-        assert_eq!(waves[0][0].key, "triv", "deterministic issue should be first");
+        // Tier-bucketing splits the wave: deterministic/haiku is "fast",
+        // S3740 routes to sonnet, so they segregate. The deterministic
+        // (fast) wave still appears first because the sort puts it ahead.
+        assert_eq!(waves.len(), 2, "fast and slow tiers should be in separate waves");
+        assert_eq!(waves[0][0].key, "triv", "fast/deterministic wave first");
+        assert_eq!(waves[1][0].key, "cplx", "slow wave second");
+    }
+
+    #[test]
+    fn test_tier_bucketing_keeps_fast_and_slow_separate() {
+        // A haiku-tier rule (S1118) and a sonnet-tier rule (S3740) on
+        // independent files used to share a wave; the haiku worker would
+        // sit idle for minutes waiting on the sonnet straggler at the wave
+        // barrier. The tier-bucket constraint forces them apart.
+        let mk = |key: &str, rule: &str, comp: &str| Issue {
+            key: key.into(),
+            rule: rule.into(),
+            severity: "MINOR".into(),
+            component: comp.into(),
+            issue_type: "CODE_SMELL".into(),
+            message: "t".into(),
+            text_range: None,
+            status: "OPEN".into(),
+            tags: vec![],
+            effort: None,
+        };
+        let issues = vec![
+            mk("fast", "java:S1118", "p:src/A.java"),
+            mk("slow", "java:S3740", "p:src/B.java"),
+        ];
+        let waves = group_issues_into_waves_with_hot(&issues, 0, &HashSet::new());
+        assert_eq!(waves.len(), 2);
+        for w in &waves {
+            let mut models = std::collections::HashSet::new();
+            for i in w {
+                models.insert(is_fast_tier_issue(i));
+            }
+            assert_eq!(models.len(), 1, "wave should be tier-uniform");
+        }
     }
 }

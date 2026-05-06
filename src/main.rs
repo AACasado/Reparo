@@ -1,6 +1,7 @@
 mod autofix_sonar;
 #[allow(dead_code)]
 mod claude;
+mod comparison;
 mod compliance;
 mod config;
 mod engine;

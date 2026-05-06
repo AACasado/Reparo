@@ -225,6 +225,11 @@ pub struct SonarClient {
     ///   1. `sonar-project.properties` (`sonar.exclusions`, `sonar.test.exclusions`)
     ///   2. reparo's own `--exclude` CLI flag / YAML `sonar.exclusions`
     exclusion_globs: Vec<String>,
+    /// Scanner property overrides loaded from `sonar-properties.yaml`
+    /// (sibling of `reparo.yaml`). Passed as `-Dkey=value` on every
+    /// `run_scanner` invocation, after the core key/url/token/branch args so
+    /// they cannot accidentally override authentication.
+    scanner_properties: Vec<(String, String)>,
 }
 
 impl SonarClient {
@@ -295,6 +300,39 @@ impl SonarClient {
             );
         }
 
+        // Forward layout/exclusion keys from `sonar-project.properties` to the
+        // scanner so the analysis honors `sonar.test.exclusions`,
+        // `sonar.exclusions`, `sonar.tests`, etc. — even when running under
+        // Maven/Gradle scanners that don't auto-read the properties file.
+        // YAML-supplied `sonar-properties.yaml` still wins for any duplicate
+        // key (explicit reparo config beats the implicit project file).
+        let mut scanner_properties: Vec<(String, String)> = config.scanner_properties.clone();
+        if props_file.exists() {
+            if let Ok(contents) = std::fs::read_to_string(&props_file) {
+                let from_props = parse_properties_keyed(&contents);
+                if !from_props.is_empty() {
+                    let yaml_keys: std::collections::HashSet<String> = scanner_properties
+                        .iter()
+                        .map(|(k, _)| k.to_lowercase())
+                        .collect();
+                    let mut added = 0usize;
+                    for (k, v) in from_props {
+                        if !yaml_keys.contains(&k.to_lowercase()) {
+                            scanner_properties.push((k, v));
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        info!(
+                            "Forwarding {} scanner property/properties from {} (test/exclusion keys)",
+                            added,
+                            props_file.display()
+                        );
+                    }
+                }
+            }
+        }
+
         Self {
             base_url: config.sonar_url.clone(),
             token: config.sonar_token.clone(),
@@ -303,6 +341,7 @@ impl SonarClient {
             supports_branches: false,
             include_test_issues: config.include_test_issues,
             exclusion_globs,
+            scanner_properties,
         }
     }
 
@@ -341,6 +380,27 @@ impl SonarClient {
         ];
         if self.supports_branches {
             common_args.push(format!("-Dsonar.branch.name={}", branch));
+        }
+
+        // Overlay properties from sonar-properties.yaml. Reserved keys are
+        // skipped — reparo manages them itself and overriding would break auth
+        // or branch routing.
+        const RESERVED: &[&str] = &[
+            "sonar.projectKey",
+            "sonar.host.url",
+            "sonar.token",
+            "sonar.login",
+            "sonar.branch.name",
+        ];
+        for (k, v) in &self.scanner_properties {
+            if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(k)) {
+                tracing::warn!(
+                    "Ignoring reserved scanner property '{}' from sonar-properties.yaml",
+                    k
+                );
+                continue;
+            }
+            common_args.push(format!("-D{}={}", k, v));
         }
 
         let output = match scanner {
@@ -593,23 +653,45 @@ impl SonarClient {
             }
         }
 
-        // Sort by: category (Security > Reliability > Maintainability)
-        //          → severity (BLOCKER > CRITICAL > MAJOR > MINOR > INFO)
-        //          → complexity descending (most complex first)
+        // Sort simpler → harder so the fix loop builds momentum on cheap wins
+        // and tackles complex issues last:
+        //   1. Estimated effort minutes ascending (cheapest first; unknown
+        //      effort — linter findings — sorts as 0 since lints are usually
+        //      trivial single-rule fixes).
+        //   2. Severity ascending in difficulty: INFO → MINOR → MAJOR →
+        //      CRITICAL → BLOCKER. Lower severity is treated as easier.
+        //   3. Rule key — clusters all issues for the same rule together so
+        //      Anthropic's prefix cache hits across consecutive calls (the
+        //      rule description and project preamble stay byte-identical, so
+        //      every same-rule call after the first reads from cache instead
+        //      of paying full input-token cost).
+        //   4. File path within a rule cluster — keeps `--resume` (US-081)
+        //      effective by chaining same-file issues consecutively.
+        //   5. Cognitive-complexity ascending (simpler function first) within
+        //      the same rule + file.
+        //   6. Stable category tiebreaker (Security > Reliability >
+        //      Maintainability) only when everything else is equal.
         all_issues.sort_by(|a, b| {
-            let cat_a = category_rank(&a.issue_type);
-            let cat_b = category_rank(&b.issue_type);
-            cat_a.cmp(&cat_b)
+            let eff_a = a.effort.as_deref().and_then(parse_effort_minutes).unwrap_or(0);
+            let eff_b = b.effort.as_deref().and_then(parse_effort_minutes).unwrap_or(0);
+            eff_a.cmp(&eff_b)
                 .then_with(|| {
+                    // INFO=4 ... BLOCKER=0 — descending rank == ascending difficulty.
                     let sev_a = severity_rank(&a.severity);
                     let sev_b = severity_rank(&b.severity);
-                    sev_a.cmp(&sev_b)
+                    sev_b.cmp(&sev_a)
                 })
+                .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| a.component.cmp(&b.component))
                 .then_with(|| {
-                    // Most complex first (higher complexity = earlier)
                     let cplx_a = extract_complexity(&a.message);
                     let cplx_b = extract_complexity(&b.message);
-                    cplx_b.cmp(&cplx_a)
+                    cplx_a.cmp(&cplx_b)
+                })
+                .then_with(|| {
+                    let cat_a = category_rank(&a.issue_type);
+                    let cat_b = category_rank(&b.issue_type);
+                    cat_a.cmp(&cat_b)
                 })
         });
 
@@ -779,6 +861,183 @@ impl SonarClient {
                 }
             }
         }
+    }
+
+    /// Whether this client believes the SonarQube server supports branch
+    /// analysis. Drives Step 6 — the reference comparison is meaningless on
+    /// Community Edition because every API call collapses onto the default
+    /// branch.
+    pub fn supports_branches(&self) -> bool {
+        self.supports_branches
+    }
+
+    /// Fetch the Quality Gate status for a branch (Step 6).
+    /// Returns `Ok(None)` when SonarQube replies 404 (branch not analyzed
+    /// yet) so the caller can warn-and-skip rather than abort the run.
+    pub async fn get_quality_gate(
+        &self,
+        branch: Option<&str>,
+    ) -> Result<Option<crate::comparison::QualityGate>> {
+        let project_id = self.project_id.clone();
+        let mut query: Vec<(&str, String)> = vec![("projectKey", project_id)];
+        if let Some(b) = branch {
+            query.push(("branch", b.to_string()));
+        }
+        let resp = self
+            .request("/api/qualitygates/project_status")
+            .query(&query)
+            .send()
+            .await
+            .context("Failed to fetch quality gate from SonarQube")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "SonarQube returned {} for quality gate status",
+                resp.status()
+            );
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let ps = match body.get("projectStatus") {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let status = ps
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN")
+            .to_string();
+        let mut conditions = Vec::new();
+        if let Some(arr) = ps.get("conditions").and_then(|v| v.as_array()) {
+            for c in arr {
+                conditions.push(crate::comparison::QgCondition {
+                    metric: c
+                        .get("metricKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    status: c
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    actual: c
+                        .get("actualValue")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    error_threshold: c
+                        .get("errorThreshold")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    comparator: c
+                        .get("comparator")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                });
+            }
+        }
+        Ok(Some(crate::comparison::QualityGate {
+            status,
+            conditions,
+        }))
+    }
+
+    /// Fetch a set of measures for a branch (Step 6).
+    /// Returns a metric→value map (parsed as f64 when possible). Missing
+    /// metrics are simply absent from the map.
+    pub async fn get_branch_measures(
+        &self,
+        branch: Option<&str>,
+        metrics: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, f64>> {
+        let metric_keys = metrics.join(",");
+        let project_id = self.project_id.clone();
+        let mut query: Vec<(&str, String)> = vec![
+            ("component", project_id),
+            ("metricKeys", metric_keys),
+        ];
+        if let Some(b) = branch {
+            query.push(("branch", b.to_string()));
+        }
+        let resp = self
+            .request("/api/measures/component")
+            .query(&query)
+            .send()
+            .await
+            .context("Failed to fetch branch measures from SonarQube")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Default::default());
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "SonarQube returned {} for branch measures",
+                resp.status()
+            );
+        }
+        let measures: ComponentMeasures = resp.json().await?;
+        let mut out = std::collections::BTreeMap::new();
+        for m in measures.component.measures {
+            if let Some(val) = m.value.as_ref().and_then(|v| v.parse::<f64>().ok()) {
+                out.insert(m.metric, val);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch issue counts grouped by severity for a branch (Step 6).
+    /// Uses `/api/issues/search` facets to avoid paginating the whole list.
+    pub async fn get_severity_counts(
+        &self,
+        branch: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, u64>> {
+        let project_id = self.project_id.clone();
+        let mut query: Vec<(&str, String)> = vec![
+            ("componentKeys", project_id),
+            ("ps", "1".to_string()),
+            ("facets", "severities".to_string()),
+            ("resolved", "false".to_string()),
+        ];
+        if let Some(b) = branch {
+            query.push(("branch", b.to_string()));
+        }
+        let resp = self
+            .request("/api/issues/search")
+            .query(&query)
+            .send()
+            .await
+            .context("Failed to fetch severity counts from SonarQube")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Default::default());
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "SonarQube returned {} for severity facet",
+                resp.status()
+            );
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(facets) = body.get("facets").and_then(|v| v.as_array()) {
+            for facet in facets {
+                if facet.get("property").and_then(|v| v.as_str()) == Some("severities") {
+                    if let Some(values) = facet.get("values").and_then(|v| v.as_array()) {
+                        for v in values {
+                            let key = v
+                                .get("val")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let count = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if !key.is_empty() {
+                                out.insert(key, count);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Check if the SonarQube server is reachable and the project exists.
@@ -1033,6 +1292,56 @@ pub fn component_to_affinity_key(component: &str, depth: usize) -> String {
     parts[..keep].join("/")
 }
 
+/// Parse layout/exclusion keys from a `sonar-project.properties` file as
+/// keyed `(key, value)` pairs.
+///
+/// Used by `SonarClient::run_scanner` to forward these properties to scanners
+/// that don't auto-read the file (Maven `mvn sonar:sonar`, Gradle `sonarqube`).
+/// `sonar-scanner` itself already reads `sonar-project.properties` from its
+/// working directory, so passing them again is redundant but harmless.
+///
+/// Only keys that affect what gets analyzed are forwarded — auth/host/branch
+/// keys remain reserved (managed by reparo) and project key remains under
+/// reparo's control.
+pub(crate) fn parse_properties_keyed(contents: &str) -> Vec<(String, String)> {
+    const KEYS: &[&str] = &[
+        "sonar.sources",
+        "sonar.tests",
+        "sonar.inclusions",
+        "sonar.test.inclusions",
+        "sonar.exclusions",
+        "sonar.test.exclusions",
+        "sonar.coverage.exclusions",
+        "sonar.cpd.exclusions",
+        "sonar.issue.ignore.multicriteria",
+    ];
+    let mut out = Vec::new();
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let eq = match line.find('=') {
+            Some(i) => i,
+            None => continue,
+        };
+        let key = line[..eq].trim();
+        // Allow exact matches and any `sonar.issue.ignore.*` subkeys, since
+        // those are the multicriteria continuation keys (e.g.
+        // `sonar.issue.ignore.multicriteria.e1.ruleKey`).
+        let matched = KEYS.iter().any(|k| *k == key)
+            || key.starts_with("sonar.issue.ignore.");
+        if !matched {
+            continue;
+        }
+        let value = line[eq + 1..].trim();
+        if !value.is_empty() {
+            out.push((key.to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
 /// Parse `sonar.exclusions`, `sonar.test.exclusions`, and `sonar.coverage.exclusions`
 /// entries from the text of a `sonar-project.properties` file.
 ///
@@ -1248,6 +1557,44 @@ other.setting=ignored
     }
 
     #[test]
+    fn test_parse_properties_keyed_forwards_layout_and_exclusion_keys() {
+        let props = r#"
+# auth keys must NOT be forwarded
+sonar.projectKey=foo
+sonar.host.url=https://sonar.example.com
+sonar.token=secret
+
+sonar.sources=src/main
+sonar.tests=src/test
+sonar.test.exclusions=src/test/**
+sonar.exclusions=**/generated/**
+sonar.issue.ignore.multicriteria=e1
+sonar.issue.ignore.multicriteria.e1.ruleKey=java:S1234
+sonar.issue.ignore.multicriteria.e1.resourceKey=**/*Test.java
+"#;
+        let got = parse_properties_keyed(props);
+        let keys: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"sonar.sources"));
+        assert!(keys.contains(&"sonar.tests"));
+        assert!(keys.contains(&"sonar.test.exclusions"));
+        assert!(keys.contains(&"sonar.exclusions"));
+        assert!(keys.contains(&"sonar.issue.ignore.multicriteria"));
+        assert!(keys.contains(&"sonar.issue.ignore.multicriteria.e1.ruleKey"));
+        assert!(keys.contains(&"sonar.issue.ignore.multicriteria.e1.resourceKey"));
+        // Auth and project key must never be forwarded — they are reserved.
+        assert!(!keys.contains(&"sonar.projectKey"));
+        assert!(!keys.contains(&"sonar.host.url"));
+        assert!(!keys.contains(&"sonar.token"));
+    }
+
+    #[test]
+    fn test_parse_properties_keyed_skips_empty_values_and_comments() {
+        let props = "# comment\nsonar.test.exclusions=\nsonar.exclusions=foo/**\n";
+        let got = parse_properties_keyed(props);
+        assert_eq!(got, vec![("sonar.exclusions".to_string(), "foo/**".to_string())]);
+    }
+
+    #[test]
     fn test_parse_properties_exclusions_empty_and_comments() {
         let props = "# nothing here\n!also a comment\n\nsonar.exclusions=";
         assert!(parse_properties_exclusions(props).is_empty());
@@ -1386,72 +1733,111 @@ other.setting=ignored
         }
     }
 
-    #[test]
-    fn test_issues_sort_category_then_severity() {
-        let mut issues = vec![
-            make_issue("1", "MINOR", "CODE_SMELL"),
-            make_issue("2", "BLOCKER", "VULNERABILITY"),
-            make_issue("3", "BLOCKER", "BUG"),
-            make_issue("4", "CRITICAL", "CODE_SMELL"),
-            make_issue("5", "CRITICAL", "BUG"),
-            make_issue("6", "MAJOR", "SECURITY_HOTSPOT"),
-            make_issue("7", "INFO", "CODE_SMELL"),
-        ];
+    /// Mirror of the fetch_issues comparator so tests can assert the
+    /// production sort strategy.
+    fn fix_order_cmp(a: &Issue, b: &Issue) -> std::cmp::Ordering {
+        let eff_a = a.effort.as_deref().and_then(parse_effort_minutes).unwrap_or(0);
+        let eff_b = b.effort.as_deref().and_then(parse_effort_minutes).unwrap_or(0);
+        eff_a.cmp(&eff_b)
+            .then_with(|| severity_rank(&b.severity).cmp(&severity_rank(&a.severity)))
+            .then_with(|| a.rule.cmp(&b.rule))
+            .then_with(|| a.component.cmp(&b.component))
+            .then_with(|| extract_complexity(&a.message).cmp(&extract_complexity(&b.message)))
+            .then_with(|| category_rank(&a.issue_type).cmp(&category_rank(&b.issue_type)))
+    }
 
-        // Apply the same sorting as fetch_issues
-        issues.sort_by(|a, b| {
-            category_rank(&a.issue_type).cmp(&category_rank(&b.issue_type))
-                .then_with(|| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)))
-                .then_with(|| extract_complexity(&b.message).cmp(&extract_complexity(&a.message)))
-        });
+    fn make_issue_with_effort(key: &str, severity: &str, ty: &str, effort: Option<&str>) -> Issue {
+        Issue { effort: effort.map(|s| s.to_string()), ..make_issue(key, severity, ty) }
+    }
 
-        let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
-        // Expected order:
-        //   Security:  BLOCKER VULN (2), MAJOR SECURITY_HOTSPOT (6)
-        //   Reliability: BLOCKER BUG (3), CRITICAL BUG (5)
-        //   Maintainability: CRITICAL CODE_SMELL (4), MINOR CODE_SMELL (1), INFO CODE_SMELL (7)
-        assert_eq!(keys, vec!["2", "6", "3", "5", "4", "1", "7"]);
+    fn make_issue_full(
+        key: &str,
+        rule: &str,
+        severity: &str,
+        component: &str,
+        effort: Option<&str>,
+    ) -> Issue {
+        Issue {
+            rule: rule.to_string(),
+            component: component.to_string(),
+            effort: effort.map(|s| s.to_string()),
+            ..make_issue(key, severity, "CODE_SMELL")
+        }
     }
 
     #[test]
-    fn test_issues_sort_same_severity_by_category() {
+    fn test_issues_sort_clusters_same_rule_for_cache_reuse() {
+        // Within the same effort+severity bucket, issues with the same rule
+        // must run consecutively so Anthropic's prefix cache hits across
+        // calls. Issues with the same rule and same file cluster further so
+        // --resume (US-081) chains them.
         let mut issues = vec![
-            make_issue("a", "MAJOR", "CODE_SMELL"),
-            make_issue("b", "MAJOR", "SECURITY_HOTSPOT"),
-            make_issue("c", "MAJOR", "BUG"),
-            make_issue("d", "MAJOR", "VULNERABILITY"),
+            make_issue_full("a", "java:S1128", "MAJOR", "proj:src/Foo.java", Some("5min")),
+            make_issue_full("b", "java:S2699", "MAJOR", "proj:src/Foo.java", Some("5min")),
+            make_issue_full("c", "java:S1128", "MAJOR", "proj:src/Bar.java", Some("5min")),
+            make_issue_full("d", "java:S2699", "MAJOR", "proj:src/Bar.java", Some("5min")),
+            make_issue_full("e", "java:S1128", "MAJOR", "proj:src/Foo.java", Some("5min")),
         ];
-
-        issues.sort_by(|a, b| {
-            category_rank(&a.issue_type).cmp(&category_rank(&b.issue_type))
-                .then_with(|| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)))
-        });
-
+        issues.sort_by(fix_order_cmp);
         let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
-        // Security (VULN + HOTSPOT, same rank) > Reliability (BUG) > Maintainability (CODE_SMELL)
-        // b and d are both Security (rank 0), stable sort preserves input order
-        assert_eq!(keys[2], "c"); // BUG
-        assert_eq!(keys[3], "a"); // CODE_SMELL
-        assert!(keys[0] == "b" || keys[0] == "d"); // both Security
+        // Expected: S1128 cluster first (alphabetical rule order), within it
+        // Bar.java < Foo.java by component path; S2699 cluster after.
+        assert_eq!(keys, vec!["c", "a", "e", "d", "b"]);
     }
 
     #[test]
-    fn test_issues_sort_same_category_severity_by_complexity() {
+    fn test_issues_sort_simpler_first_by_effort() {
         let mut issues = vec![
-            Issue { message: "Refactor this function to reduce its Cognitive Complexity from 15 to the 15 allowed.".to_string(), ..make_issue("low", "CRITICAL", "CODE_SMELL") },
-            Issue { message: "Refactor this function to reduce its Cognitive Complexity from 108 to the 15 allowed.".to_string(), ..make_issue("high", "CRITICAL", "CODE_SMELL") },
-            Issue { message: "Refactor this function to reduce its Cognitive Complexity from 45 to the 15 allowed.".to_string(), ..make_issue("mid", "CRITICAL", "CODE_SMELL") },
+            make_issue_with_effort("hard", "MAJOR", "BUG", Some("2h")),
+            make_issue_with_effort("easy", "MAJOR", "BUG", Some("5min")),
+            make_issue_with_effort("mid", "MAJOR", "BUG", Some("30min")),
         ];
-
-        issues.sort_by(|a, b| {
-            category_rank(&a.issue_type).cmp(&category_rank(&b.issue_type))
-                .then_with(|| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)))
-                .then_with(|| extract_complexity(&b.message).cmp(&extract_complexity(&a.message)))
-        });
-
+        issues.sort_by(fix_order_cmp);
         let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
-        // Most complex first: 108, 45, 15
-        assert_eq!(keys, vec!["high", "mid", "low"]);
+        assert_eq!(keys, vec!["easy", "mid", "hard"]);
+    }
+
+    #[test]
+    fn test_issues_sort_ties_break_by_severity_lower_first() {
+        // Same effort — INFO/MINOR (easier) should come before BLOCKER (harder).
+        let mut issues = vec![
+            make_issue_with_effort("blocker", "BLOCKER", "BUG", Some("10min")),
+            make_issue_with_effort("info", "INFO", "CODE_SMELL", Some("10min")),
+            make_issue_with_effort("major", "MAJOR", "BUG", Some("10min")),
+        ];
+        issues.sort_by(fix_order_cmp);
+        let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["info", "major", "blocker"]);
+    }
+
+    #[test]
+    fn test_issues_sort_unknown_effort_treated_as_zero() {
+        // Linter-style synthetic issues (effort=None) should sort as simplest.
+        let mut issues = vec![
+            make_issue_with_effort("real", "MAJOR", "BUG", Some("5min")),
+            make_issue_with_effort("lint", "MAJOR", "CODE_SMELL", None),
+        ];
+        issues.sort_by(fix_order_cmp);
+        let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["lint", "real"]);
+    }
+
+    #[test]
+    fn test_issues_sort_same_effort_severity_uses_complexity_ascending() {
+        let mut issues = vec![
+            Issue {
+                message: "Refactor this function to reduce its Cognitive Complexity from 108 to the 15 allowed.".to_string(),
+                ..make_issue_with_effort("high", "MAJOR", "CODE_SMELL", Some("20min"))
+            },
+            Issue {
+                message: "Refactor this function to reduce its Cognitive Complexity from 16 to the 15 allowed.".to_string(),
+                ..make_issue_with_effort("low", "MAJOR", "CODE_SMELL", Some("20min"))
+            },
+        ];
+        issues.sort_by(fix_order_cmp);
+        let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
+        // Lower complexity first (simpler refactor).
+        assert_eq!(keys, vec!["low", "high"]);
     }
 
     #[test]

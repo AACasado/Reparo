@@ -175,6 +175,55 @@ pub(crate) fn partition_blocklisted(
     (runnable, skipped)
 }
 
+/// Drop issues whose (file_path, rule) pair already failed `threshold` or
+/// more times during this run. Returns the runnable subset plus a
+/// `NeedsReview` result for each dropped issue (matches the worker-side
+/// short-circuit text in `process_issue`).
+///
+/// Pre-filtering before wave dispatch is the only way to avoid wasting a
+/// wave slot on these — once they reach the worker, the slot is already
+/// committed: a worktree was allocated and a worker is blocked on the wave
+/// barrier. With this filter, blocked issues never consume parallelism, and
+/// they're also dropped from queued *future* waves, so a single failure can't
+/// quietly burn N more wave slots before the failure-memory check fires.
+pub(crate) fn partition_failure_memory_blocked(
+    issues: Vec<sonar::Issue>,
+    failure_memory: &std::sync::Mutex<std::collections::HashMap<(String, String), u32>>,
+    threshold: u32,
+) -> (Vec<sonar::Issue>, Vec<crate::report::IssueResult>) {
+    let memory = failure_memory.lock().expect("fix_failure_memory mutex poisoned");
+    let mut runnable = Vec::with_capacity(issues.len());
+    let mut skipped = Vec::new();
+    for issue in issues {
+        let file_path = sonar::component_to_path(&issue.component);
+        let key = (file_path.clone(), issue.rule.clone());
+        let prior = memory.get(&key).copied().unwrap_or(0);
+        if prior >= threshold {
+            let reason = format!(
+                "Skipped: {} prior issue(s) with rule {} on {} have already failed during this run; further attempts are unlikely to succeed without human review",
+                prior, issue.rule, file_path
+            );
+            skipped.push(crate::report::IssueResult {
+                issue_key: issue.key.clone(),
+                rule: issue.rule.clone(),
+                severity: issue.severity.clone(),
+                issue_type: issue.issue_type.clone(),
+                message: issue.message.clone(),
+                file: file_path,
+                lines: format_lines(&issue.text_range),
+                status: crate::report::FixStatus::NeedsReview(reason),
+                change_description: String::new(),
+                tests_added: Vec::new(),
+                pr_url: None,
+                diff_summary: None,
+            });
+        } else {
+            runnable.push(issue);
+        }
+    }
+    (runnable, skipped)
+}
+
 /// Returns true when a shell command is a no-op `echo` placeholder that users
 /// set when they have no formatter/linter/etc. configured (e.g.
 /// `echo "No formatter configured"`). Every such call costs ~400-500 ms of
@@ -410,16 +459,46 @@ pub(crate) fn merge_lint_and_sonar_issues(
     out
 }
 
+/// Strip ANSI escape sequences (ESC [ ... letter) from a string.
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next(); // consume '['
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Parse test output to extract names of failing tests (US-007).
 ///
 /// Handles common test runner output formats:
 /// - pytest: `FAILED tests/test_foo.py::test_bar`
 /// - Maven Surefire: `[ERROR]   ClassName.methodName:line » ExceptionType` under
-///   `[ERROR] Failures:` / `[ERROR] Errors:` headers
+///   `[ERROR] Failures:` / `[ERROR] Errors:` headers, or inline
+///   `<<< FAILURE! - in com.example.ClassName` lines
 /// - Jest: `FAIL src/foo.test.js` + `✕ test name`
 /// - Go: `--- FAIL: TestFoo`
 /// - Rust: `test module::test_name ... FAILED`
 pub(crate) fn parse_failing_tests(output: &str) -> Vec<String> {
+    // mvnd emits ANSI escape codes even on piped stdout; strip them so the
+    // [ERROR] prefix matching below works correctly.
+    let stripped;
+    let output: &str = if output.contains('\x1b') {
+        stripped = strip_ansi_codes(output);
+        &stripped
+    } else {
+        output
+    };
+
     let mut failures = Vec::new();
     // Maven Surefire emits blocks of test failures under:
     //   [ERROR] Failures:
@@ -430,6 +509,11 @@ pub(crate) fn parse_failing_tests(output: &str) -> Vec<String> {
     // We toggle a flag when we see one of those headers and parse the
     // "ClassName.method" from subsequent "[ERROR]  " lines until an [INFO]
     // line resets the context.
+    //
+    // Surefire also emits inline per-class failure lines:
+    //   [ERROR] Tests run: 1, Failures: 1, ... <<< FAILURE! - in com.example.Foo
+    // We capture the class name from those as a fallback when the summary
+    // block is absent (e.g. mvnd sometimes omits it).
     let mut in_maven_block = false;
 
     for line in output.lines() {
@@ -463,6 +547,21 @@ pub(crate) fn parse_failing_tests(output: &str) -> Vec<String> {
                     failures.push(head.to_string());
                     continue;
                 }
+            }
+        }
+
+        // Surefire inline per-class failure line (fallback when summary block absent):
+        //   [ERROR] Tests run: ..., <<< FAILURE! - in com.example.ClassName
+        if let Some(class_part) = trimmed
+            .find("<<< FAILURE! - in ")
+            .map(|idx| trimmed[idx + "<<< FAILURE! - in ".len()..].trim())
+        {
+            let class_name = class_part.split_whitespace().next().unwrap_or("").trim();
+            if class_name.contains('.')
+                && class_name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '$')
+            {
+                failures.push(class_name.to_string());
+                continue;
             }
         }
 
@@ -1868,6 +1967,22 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Detect "no tests to run" output from common test runners. When the project
+/// has no tests at all (or none matching a filter), we don't want to abort
+/// preflight — the coverage-boost phase will generate them.
+pub(crate) fn is_no_tests_output(output: &str) -> bool {
+    // Maven Surefire: `No tests were executed!` / `No tests matching pattern ... were executed`
+    // Pytest: `no tests ran`
+    // Jest:  `No tests found`
+    // Cargo: `running 0 tests` (only signal when paired with success, but used here defensively)
+    let lower = output.to_lowercase();
+    lower.contains("no tests were executed")
+        || lower.contains("no tests matching pattern")
+        || lower.contains("no tests to run")
+        || lower.contains("no tests found")
+        || lower.contains("no tests ran")
+}
+
 /// Truncate keeping the **tail** of the string — useful for build/test output
 /// where errors appear at the end.
 pub(crate) fn truncate_tail(s: &str, max: usize) -> String {
@@ -2521,6 +2636,58 @@ FAIL src/components/Button.test.tsx
         );
         assert!(
             failures.contains(&"EntityServiceImplAdditionalCoverageTest.processCollectionAttribute_nullDesc_logsAndContinues".to_string()),
+            "got: {:?}", failures
+        );
+    }
+
+    #[test]
+    fn test_parse_failing_tests_maven_ansi() {
+        // mvnd emits ANSI codes even on piped stdout; the [ERROR] prefix is wrapped
+        let output = "\
+\x1b[1m[INFO]\x1b[m Running com.example.FooTest\n\
+\x1b[1m[INFO]\x1b[m Results:\n\
+\x1b[1m[INFO]\x1b[m \n\
+\x1b[1;31m[ERROR]\x1b[m Failures:\n\
+\x1b[1;31m[ERROR]\x1b[m   com.example.FooTest.myMethod:42 expected:<1> but was:<2>\n\
+\x1b[1;31m[ERROR]\x1b[m Errors:\n\
+\x1b[1;31m[ERROR]\x1b[m   com.example.BarTest.otherMethod:10 \u{bb} NullPointerException\n\
+\x1b[1m[INFO]\x1b[m BUILD FAILURE\n";
+        let failures = parse_failing_tests(output);
+        assert!(
+            failures.contains(&"com.example.FooTest.myMethod".to_string()),
+            "got: {:?}", failures
+        );
+        assert!(
+            failures.contains(&"com.example.BarTest.otherMethod".to_string()),
+            "got: {:?}", failures
+        );
+    }
+
+    #[test]
+    fn test_parse_failing_tests_maven_inline_failure() {
+        // Surefire inline per-class failure line — present even when summary block absent
+        let output = "\
+[INFO] Running com.example.FooTest\n\
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.042 s <<< FAILURE! - in com.example.FooTest\n\
+[INFO]\n\
+[INFO] BUILD FAILURE\n";
+        let failures = parse_failing_tests(output);
+        assert!(
+            failures.contains(&"com.example.FooTest".to_string()),
+            "got: {:?}", failures
+        );
+    }
+
+    #[test]
+    fn test_parse_failing_tests_maven_inline_failure_ansi() {
+        // Same but with ANSI codes (mvnd)
+        let output = "\
+\x1b[1m[INFO]\x1b[m Running com.example.FooTest\n\
+\x1b[1;31m[ERROR]\x1b[m Tests run: 1, Failures: 1, Errors: 0, Skipped: 0 <<< FAILURE! - in com.example.FooTest\n\
+\x1b[1m[INFO]\x1b[m BUILD FAILURE\n";
+        let failures = parse_failing_tests(output);
+        assert!(
+            failures.contains(&"com.example.FooTest".to_string()),
             "got: {:?}", failures
         );
     }

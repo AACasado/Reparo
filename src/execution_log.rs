@@ -921,6 +921,58 @@ impl ExecutionLog {
         ));
         drop(stmt);
 
+        // Prompt-cache hit rate. Anthropic's prefix cache writes on first
+        // exposure (charged at 1.25× base input) and reads on subsequent
+        // identical prefixes (charged at 0.1× base input). A high read-share
+        // means reparo's issue ordering is keeping prefixes stable across
+        // calls — the main lever we can pull from the orchestrator side.
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_creation_tokens), 0)
+             FROM ai_calls
+             WHERE run_id = ?1",
+        )?;
+        let (raw_input, cache_read, cache_creation): (i64, i64, i64) = stmt
+            .query_row(params![&self.run_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap_or((0, 0, 0));
+        let total_input_all = raw_input + cache_read + cache_creation;
+        if total_input_all > 0 {
+            let hit_rate = (cache_read as f64) * 100.0 / (total_input_all as f64);
+            let write_rate = (cache_creation as f64) * 100.0 / (total_input_all as f64);
+            let uncached_rate = (raw_input as f64) * 100.0 / (total_input_all as f64);
+            out.push_str("## Prompt-cache utilization\n\n");
+            out.push_str(&format!(
+                "- **Cache reads:** {} tokens ({:.1}% of input — billed at ~10% of base rate)\n",
+                fmt_num(cache_read as u64),
+                hit_rate,
+            ));
+            out.push_str(&format!(
+                "- **Cache writes:** {} tokens ({:.1}% of input — billed at ~125% of base rate)\n",
+                fmt_num(cache_creation as u64),
+                write_rate,
+            ));
+            out.push_str(&format!(
+                "- **Uncached:** {} tokens ({:.1}% of input — billed at base rate)\n",
+                fmt_num(raw_input as u64),
+                uncached_rate,
+            ));
+            // Heuristic effective-savings estimate vs. an all-uncached baseline.
+            // Per-token rates are relative: cached read ≈ 0.1×, cache write ≈ 1.25×.
+            let baseline = total_input_all as f64;
+            let effective =
+                (raw_input as f64) + (cache_read as f64) * 0.1 + (cache_creation as f64) * 1.25;
+            let savings_pct = ((baseline - effective) / baseline) * 100.0;
+            out.push_str(&format!(
+                "- **Estimated input-token cost vs. uncached baseline:** {:+.1}% \
+                 (negative = savings; positive = net overhead from cache writes)\n\n",
+                -savings_pct,
+            ));
+        }
+        drop(stmt);
+
         // Breakdown by model
         out.push_str("## Token usage by model\n\n");
         out.push_str("| Engine | Model | Effort | Calls | Input | Cache read | Output |\n");

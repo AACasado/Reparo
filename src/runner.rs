@@ -1814,6 +1814,169 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
 /// Supports lcov, JaCoCo XML, and Cobertura XML formats.
 ///
 /// Returns `None` if the file cannot be read or contains no coverage data.
+/// Discover source files for the bootstrap path: when the project has no
+/// tests yet, the coverage command produces no report, so the coverage-boost
+/// phase has nothing to drive AI test generation against. This function fills
+/// that gap by walking the project tree using either user-supplied glob
+/// patterns or sensible defaults inferred from the build tool.
+///
+/// Returned paths are **relative to `project_path`** (forward-slash separated)
+/// so they line up with how lcov / JaCoCo report file paths.
+///
+/// `extra_excludes` are user-configured `coverage_exclude` patterns. Files
+/// matching common test-file heuristics or `target/`, `build/`, `node_modules/`
+/// etc. are always skipped.
+pub fn discover_source_files(
+    project_path: &Path,
+    user_globs: &[String],
+    fallback_globs: &[String],
+) -> Vec<String> {
+    let globs: Vec<String> = if !user_globs.is_empty() {
+        user_globs.to_vec()
+    } else {
+        fallback_globs.to_vec()
+    };
+    if globs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for pattern in &globs {
+        // glob crate works against absolute or cwd-relative paths; combine with project root.
+        let abs_pattern = if Path::new(pattern).is_absolute() {
+            pattern.clone()
+        } else {
+            project_path.join(pattern).to_string_lossy().into_owned()
+        };
+        let entries = match glob::glob(&abs_pattern) {
+            Ok(g) => g,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if !entry.is_file() {
+                continue;
+            }
+            let rel = match entry.strip_prefix(project_path) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if is_test_path(&rel) || is_build_artifact_path(&rel) {
+                continue;
+            }
+            if seen.insert(rel.clone()) {
+                out.push(rel);
+            }
+        }
+    }
+
+    out.sort();
+    out
+}
+
+fn is_test_path(rel: &str) -> bool {
+    let lower = rel.to_lowercase();
+    lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.ends_with("_test.go")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.jsx")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".spec.jsx")
+        || lower.ends_with("test.java")
+        || lower.ends_with("tests.java")
+        || lower.ends_with("it.java") // *IT.java integration tests
+        || lower.ends_with("_test.py")
+        || lower.starts_with("test_")
+}
+
+fn is_build_artifact_path(rel: &str) -> bool {
+    let lower = rel.to_lowercase();
+    lower.starts_with("target/")
+        || lower.contains("/target/")
+        || lower.starts_with("build/")
+        || lower.contains("/build/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with(".gradle/")
+        || lower.contains("/generated-sources/")
+        || lower.contains("/generated/")
+        || lower.starts_with("dist/")
+        || lower.starts_with(".venv/")
+        || lower.starts_with("venv/")
+        || lower.starts_with("__pycache__/")
+        || lower.contains("/__pycache__/")
+}
+
+/// Default source globs derived from common build-tool layouts. Used when
+/// the user did not configure `commands.source_globs` explicitly. We err on
+/// the side of including more rather than less — `discover_source_files`
+/// dedupes results.
+pub fn default_source_globs(project_path: &Path) -> Vec<String> {
+    let mut globs: Vec<String> = Vec::new();
+    let has = |p: &str| project_path.join(p).exists();
+
+    // Java / Kotlin / Scala / Groovy (Maven & Gradle)
+    if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") || has("settings.gradle") {
+        globs.push("src/main/java/**/*.java".into());
+        globs.push("src/main/kotlin/**/*.kt".into());
+        globs.push("src/main/scala/**/*.scala".into());
+        globs.push("src/main/groovy/**/*.groovy".into());
+    }
+    // Node / TS
+    if has("package.json") {
+        globs.push("src/**/*.ts".into());
+        globs.push("src/**/*.tsx".into());
+        globs.push("src/**/*.js".into());
+        globs.push("src/**/*.jsx".into());
+        globs.push("lib/**/*.ts".into());
+        globs.push("lib/**/*.js".into());
+    }
+    // Python
+    if has("pyproject.toml") || has("setup.py") || has("setup.cfg") {
+        globs.push("src/**/*.py".into());
+        globs.push("**/*.py".into());
+    }
+    // Rust
+    if has("Cargo.toml") {
+        globs.push("src/**/*.rs".into());
+    }
+    // Go
+    if has("go.mod") {
+        globs.push("**/*.go".into());
+    }
+    // C# / .NET
+    if has("Directory.Build.props") || project_path.read_dir().map(|mut d| {
+        d.any(|e| e.as_ref().map(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.ends_with(".csproj") || s.ends_with(".sln")
+        }).unwrap_or(false))
+    }).unwrap_or(false) {
+        globs.push("**/*.cs".into());
+    }
+
+    globs
+}
+
+/// Count source lines (excluding blank/whitespace-only lines) in a file. Used
+/// to synthesize a `FileCoverage` entry for bootstrap mode where no coverage
+/// report exists.
+pub fn count_source_lines(path: &Path) -> u64 {
+    match std::fs::read_to_string(path) {
+        Ok(c) => c.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+        Err(_) => 0,
+    }
+}
+
 pub fn overall_lcov_coverage(report_path: &Path) -> Option<f64> {
     let file_coverages = per_file_lcov_coverage(report_path);
     if file_coverages.is_empty() {
@@ -1932,6 +2095,67 @@ pub fn extract_error_summary(output: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    // -- bootstrap source discovery --
+
+    #[test]
+    fn discover_source_files_uses_user_globs_when_provided() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        fs::create_dir_all(p.join("src/main/java/com")).unwrap();
+        fs::create_dir_all(p.join("src/test/java/com")).unwrap();
+        fs::create_dir_all(p.join("target/classes/com")).unwrap();
+        fs::write(p.join("src/main/java/com/Foo.java"), "class Foo {}").unwrap();
+        fs::write(p.join("src/main/java/com/Bar.java"), "class Bar {}").unwrap();
+        fs::write(p.join("src/test/java/com/FooTest.java"), "class FooTest {}").unwrap();
+        fs::write(p.join("target/classes/com/Foo.class"), "x").unwrap();
+
+        let user = vec!["src/main/java/**/*.java".to_string()];
+        let files = discover_source_files(p, &user, &[]);
+        assert_eq!(files.len(), 2, "got {:?}", files);
+        assert!(files.contains(&"src/main/java/com/Foo.java".to_string()));
+        assert!(files.contains(&"src/main/java/com/Bar.java".to_string()));
+    }
+
+    #[test]
+    fn discover_source_files_skips_tests_and_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        fs::create_dir_all(p.join("src/main/java")).unwrap();
+        fs::create_dir_all(p.join("src/test/java")).unwrap();
+        fs::create_dir_all(p.join("target")).unwrap();
+        fs::write(p.join("src/main/java/A.java"), "x").unwrap();
+        fs::write(p.join("src/test/java/ATest.java"), "x").unwrap();
+        fs::write(p.join("target/A.java"), "x").unwrap();
+
+        let user = vec!["**/*.java".to_string()];
+        let files = discover_source_files(p, &user, &[]);
+        assert_eq!(files, vec!["src/main/java/A.java".to_string()]);
+    }
+
+    #[test]
+    fn default_source_globs_detects_maven() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        let globs = default_source_globs(tmp.path());
+        assert!(globs.iter().any(|g| g.contains("src/main/java")));
+    }
+
+    #[test]
+    fn default_source_globs_detects_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        let globs = default_source_globs(tmp.path());
+        assert!(globs.iter().any(|g| g.ends_with("*.ts")));
+    }
+
+    #[test]
+    fn count_source_lines_skips_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("a.txt");
+        fs::write(&f, "line1\n\n   \nline2\n").unwrap();
+        assert_eq!(count_source_lines(&f), 2);
+    }
 
     // -- derive_surefire_filter --
 

@@ -49,8 +49,32 @@ impl ClaudeTier {
     }
 
     /// Compute the effective timeout from a base timeout.
+    ///
+    /// Beyond the multiplier, a per-(model, effort) hard ceiling caps the
+    /// result. Empirically, successful sonnet:medium fixes complete in
+    /// 17–90 s; runs that pass the ~240 s mark are essentially always stuck
+    /// (the model produces no diff and the orchestrator records "Claude
+    /// made no changes" or hits the timeout). Without the ceiling, a user
+    /// who sets `claude_timeout=600` to give occasional hard fixes more
+    /// room turns every routine sonnet:medium call into a 420 s wait — and
+    /// dead workers block the whole wave from advancing. The ceiling
+    /// preserves the user's high base for the few tiers that genuinely
+    /// benefit (opus, sonnet:high) while bounding routine calls.
     pub fn effective_timeout(&self, base_timeout: u64) -> u64 {
-        (base_timeout as f64 * self.timeout_multiplier) as u64
+        let raw = (base_timeout as f64 * self.timeout_multiplier) as u64;
+        // Empirically, successful haiku runs complete in 17-50s; anything past
+        // ~90s is the model thrashing with no diff produced. Cap aggressively —
+        // a stuck worker blocks the wave barrier for everyone else.
+        let ceiling: u64 = match (self.model, self.effort) {
+            ("haiku", _) => 120,
+            ("sonnet", "low") => 150,
+            ("sonnet", "medium") => 240,
+            ("sonnet", "high") => 360,
+            ("opus", "high") => 600,
+            ("opus", "max") => 900,
+            _ => 300,
+        };
+        raw.min(ceiling)
     }
 }
 
@@ -254,20 +278,18 @@ fn classify_issue_tier_base(
     // --- Cognitive complexity: single-method difficulty ---
     //
     // `classify_issue_tier` sees one issue in one file. Cognitive complexity,
-    // however high, is always within a single method. Opus's advantage over
-    // Sonnet is cross-file reasoning — not "think harder about this one
-    // method". So we keep every cognitive-complexity fix on Sonnet, with
-    // effort (not model) scaling by the size of the refactor. The only case
-    // that escalates to Opus is extreme complexity (>80 after max); even
-    // there, we use effort=high (not max) because max is reserved for
-    // genuinely multi-class work (see `classify_dedup_tier`).
+    // however high, is always within a single method. Effort (not model)
+    // scales with the size of the refactor, and the ceiling is `sonnet:high`.
+    // Opus is never picked here — it's reserved as a last-resort fallback
+    // reachable only through the fix_loop retry ladder, after sonnet has
+    // demonstrably failed.
     if rule_suffix == "S3776" {
         let complexity = parse_complexity_from_message(message);
         return match complexity {
             Some(c) if c <= 20 => ClaudeTier::with_timeout("sonnet", "medium", 0.7),
             Some(c) if c <= 40 => ClaudeTier::with_timeout("sonnet", "medium", 0.7),
             Some(c) if c <= 70 => ClaudeTier::with_timeout("sonnet", "high", 1.0),
-            Some(_) => ClaudeTier::with_timeout("opus", "high", 1.5),
+            Some(_) => ClaudeTier::with_timeout("sonnet", "high", 1.0),
             None => {
                 // Can't parse — use affected lines as proxy.
                 if affected_lines > 200 {
@@ -282,10 +304,10 @@ fn classify_issue_tier_base(
     // --- Default: severity + scope-based fallback ---
     //
     // Severity is NOT a reliable proxy for difficulty. Line count isn't
-    // either — a 100-line BLOCKER could still be a rote edit. Since this
-    // classifier only sees a single-file issue, the ceiling is sonnet:high.
-    // Opus is reachable only via `classify_dedup_tier` (cross-class work
-    // by definition) and the extreme-cognitive-complexity branch above.
+    // either — a 100-line BLOCKER could still be a rote edit. The ceiling
+    // here (and in every other initial classifier) is `sonnet:high`. Opus
+    // is reachable only via the fix_loop retry ladder, after sonnet has
+    // demonstrably failed.
     //
     // MINOR/INFO unknown rules: default to haiku. If the fix turns out to be
     // beyond haiku's reach, the build/test-repair ladder escalates on the
@@ -306,15 +328,11 @@ fn classify_issue_tier_base(
 }
 
 /// Classify deduplication difficulty.
-/// Lines that are not 100% identical (structural duplicates with small variations)
-/// are much harder to refactor — need opus + max effort.
+/// Initial classification ceiling is `sonnet:high`. Cross-class refactors
+/// that sonnet can't crack escalate to opus only via the fix_loop retry
+/// ladder, after sonnet has demonstrably failed — not speculatively up front.
 pub fn classify_dedup_tier(duplicated_lines: u64, duplication_pct: f64) -> ClaudeTier {
-    // Very high duplication with many lines = very difficult
-    if duplicated_lines > 200 || duplication_pct > 50.0 {
-        ClaudeTier::with_timeout("opus", "max", 2.0)
-    } else if duplicated_lines > 100 || duplication_pct > 30.0 {
-        ClaudeTier::with_timeout("opus", "high", 1.5)
-    } else if duplicated_lines > 50 || duplication_pct > 15.0 {
+    if duplicated_lines > 50 || duplication_pct > 15.0 {
         ClaudeTier::with_timeout("sonnet", "high", 1.0)
     } else {
         ClaudeTier::with_timeout("sonnet", "medium", 0.7)
@@ -1331,9 +1349,10 @@ mod tests {
         assert_eq!(tier.model, "sonnet");
         assert_eq!(tier.effort, "high");
 
-        // >70 extreme: opus:high (NOT max). Max reserved for multi-class dedup.
+        // >70 extreme: still capped at sonnet:high. Opus is reserved for the
+        // fix_loop retry ladder, never picked at initial classification.
         let tier = classify_issue_tier("java:S3776", "CRITICAL", "from 108 to the 15 allowed", 200, None);
-        assert_eq!(tier.model, "opus");
+        assert_eq!(tier.model, "sonnet");
         assert_eq!(tier.effort, "high");
     }
 
@@ -1724,9 +1743,11 @@ mod tests {
         let hi = classify_test_gen_tier(80, 200, &tiers);
         assert_eq!(hi.effort, "high");
 
-        // >100 uncovered → opus (complex)
+        // >100 uncovered → sonnet:high (complex). Opus is not picked at
+        // initial classification — only the retry ladder reaches for it.
         let large = classify_test_gen_tier(120, 200, &tiers);
-        assert_eq!(large.model, "opus");
+        assert_eq!(large.model, "sonnet");
+        assert_eq!(large.effort, "high");
     }
 
     #[test]
@@ -1746,9 +1767,10 @@ mod tests {
         let large = classify_chunk_test_gen_tier(40, 90, &tiers);
         assert_eq!(large.effort, "high");
 
-        // Very complex method
+        // Very complex method — capped at sonnet:high; opus only via retry ladder.
         let complex = classify_chunk_test_gen_tier(70, 200, &tiers);
-        assert_eq!(complex.model, "opus");
+        assert_eq!(complex.model, "sonnet");
+        assert_eq!(complex.effort, "high");
     }
 
     #[test]

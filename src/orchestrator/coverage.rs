@@ -37,28 +37,101 @@ impl Orchestrator {
         // Track total measurements to show in the summary log.
         let mut total_measurements: u32 = 0;
 
-        // Initial coverage measurement
-        let overall_pct = match self.run_coverage_and_measure(&cov_cmd) {
+        // Initial coverage measurement. When the project has no tests yet,
+        // the coverage command produces no report → fall back to source-file
+        // discovery and pretend everything is 0% covered. This is the
+        // bootstrap path that lets Reparo seed an empty module.
+        let measured = self.run_coverage_and_measure(&cov_cmd);
+        let mut bootstrap_mode = false;
+        let overall_pct = match measured {
             Some(pct) => {
                 total_measurements += 1;
                 pct
             }
             None => {
-                warn!("Could not measure project coverage — skipping coverage gate");
-                return Ok(());
+                warn!(
+                    "Could not measure project coverage — entering bootstrap mode (no tests yet?). \
+                     Will discover source files via globs and synthesize 0% coverage."
+                );
+                bootstrap_mode = true;
+                0.0
             }
         };
 
-        // Get per-file coverage sorted ascending (least covered first)
-        let lcov_path = match runner::find_lcov_report_with_hint(&self.config.path, self.config.commands.coverage_report.as_deref()) {
-            Some(p) => p,
-            None => {
-                warn!("No lcov report found — cannot identify uncovered files");
-                return Ok(());
+        // Get per-file coverage sorted ascending (least covered first).
+        // In bootstrap mode (no coverage report), synthesize entries from
+        // discovered source files instead of bailing. We also enter bootstrap
+        // when a report exists but parses to zero per-file entries (empty
+        // jacoco.exec).
+        let file_coverages: Vec<runner::FileCoverage> = if bootstrap_mode {
+            self.synthesize_file_coverages_from_sources()
+        } else {
+            match runner::find_lcov_report_with_hint(
+                &self.config.path,
+                self.config.commands.coverage_report.as_deref(),
+            ) {
+                None => {
+                    warn!("No lcov report found — entering bootstrap mode (source discovery)");
+                    bootstrap_mode = true;
+                    self.synthesize_file_coverages_from_sources()
+                }
+                Some(lcov_path) => {
+                    let parsed = runner::per_file_lcov_coverage(&lcov_path);
+                    if parsed.is_empty() {
+                        warn!(
+                            "Coverage report at {} contained no per-file data — entering bootstrap mode",
+                            lcov_path.display()
+                        );
+                        bootstrap_mode = true;
+                        self.synthesize_file_coverages_from_sources()
+                    } else {
+                        // Detect "report exists, has per-file entries, but ZERO
+                        // executions across the entire codebase". This is the
+                        // structural cue that tests didn't actually run — JaCoCo
+                        // (and lcov) still emit per-class entries for every
+                        // compiled source even when zero tests executed, so the
+                        // parser succeeds but every entry has covered_lines=0.
+                        // Treat as bootstrap and warn loudly so the user knows
+                        // the build is likely skipping tests (-P profile,
+                        // -Dtest=!X exclusion, <skipTests>, missing test dir).
+                        let total_lines: u64 = parsed.iter().map(|fc| fc.total_lines).sum();
+                        let total_covered: u64 = parsed.iter().map(|fc| fc.covered_lines).sum();
+                        if total_covered == 0 && total_lines > 0 {
+                            warn!(
+                                "Coverage report at {} has {} file(s) totalling {} lines but ZERO \
+                                 covered — tests likely aren't running. Common causes: profile \
+                                 skips tests (e.g. -Pjar with <skipTests>true</skipTests>), \
+                                 -Dtest=!X excludes everything, <maven.test.skip>true</> in pom.xml, \
+                                 or empty src/test/. Entering bootstrap mode to seed tests.",
+                                lcov_path.display(), parsed.len(), total_lines
+                            );
+                            bootstrap_mode = true;
+                            // Use parsed entries (they have real source paths +
+                            // line counts) instead of re-globbing — saves a
+                            // disk walk and preserves any uncovered_lines hints.
+                            parsed
+                        } else {
+                            parsed
+                        }
+                    }
+                }
             }
         };
 
-        let file_coverages = runner::per_file_lcov_coverage(&lcov_path);
+        if bootstrap_mode && file_coverages.is_empty() {
+            warn!(
+                "Bootstrap mode: no source files discovered. Set `commands.source_globs` in reparo.yaml \
+                 to point at your source tree (or check that your project layout matches a known build tool)."
+            );
+            return Ok(());
+        }
+        if bootstrap_mode {
+            color_info!(
+                "Bootstrap: discovered {} source file(s) with no existing test coverage — \
+                 will generate tests for all of them",
+                file_coverages.len()
+            );
+        }
 
         // Build the list of files that need boosting:
         // 1. Files needed to reach overall min_coverage (sorted by coverage asc)
@@ -820,6 +893,45 @@ impl Orchestrator {
                 self.config.test_generation.test_source_root.as_deref(),
                 self.config.test_generation.test_spec_segments,
             ));
+        // Ensure the test directory exists before invoking the AI. When the
+        // project has never had tests, the parent dirs (src/test/java/<pkg>/)
+        // don't exist, and `claude -d` writing into a nonexistent directory
+        // either fails silently or gets placed unpredictably. Pre-creating
+        // gives the model a deterministic target and lets bootstrap-mode runs
+        // succeed even on modules that were never set up for testing.
+        if let Some(tp) = expected_test_path.as_deref() {
+            let abs = self.config.path.join(tp);
+            if let Some(parent) = abs.parent() {
+                if !parent.exists() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        warn!("Failed to create test directory {}: {}", parent.display(), e);
+                    } else {
+                        info!("Created test directory: {}", parent.display());
+                    }
+                }
+            }
+        } else {
+            // No explicit test_dir configured — try the canonical Maven/Gradle
+            // layout (src/test/java/<package>/) when the source is Java/Kotlin
+            // and the directory is missing. Best-effort: if the project uses a
+            // different layout the AI will still place tests correctly.
+            if fc.file.ends_with(".java") || fc.file.ends_with(".kt") {
+                let pkg_dir = runner::derive_test_package(&fc.file)
+                    .map(|p| p.replace('.', "/"));
+                let lang_dir = if fc.file.ends_with(".kt") { "src/test/kotlin" } else { "src/test/java" };
+                let parent = match pkg_dir {
+                    Some(p) => self.config.path.join(lang_dir).join(p),
+                    None => self.config.path.join(lang_dir),
+                };
+                if !parent.exists() {
+                    if let Err(e) = std::fs::create_dir_all(&parent) {
+                        warn!("Failed to create test directory {}: {}", parent.display(), e);
+                    } else {
+                        info!("Created test directory: {}", parent.display());
+                    }
+                }
+            }
+        }
         let mut round: u32 = 0;
         let mut any_success = false;
         let mut previous_coverage_pct = fc.coverage_pct;
@@ -2085,6 +2197,43 @@ impl Orchestrator {
     }
 
     /// Run the coverage command and return the overall project coverage percentage.
+    /// Bootstrap path: enumerate source files via globs and emit synthetic
+    /// `FileCoverage` entries with 0% coverage so the rest of
+    /// `boost_coverage_to_threshold` can drive AI test generation against an
+    /// empty module. Used when no coverage report can be produced (e.g. the
+    /// project has no tests yet).
+    fn synthesize_file_coverages_from_sources(&self) -> Vec<runner::FileCoverage> {
+        let user_globs = &self.config.commands.source_globs;
+        let fallback = runner::default_source_globs(&self.config.path);
+        let files = runner::discover_source_files(&self.config.path, user_globs, &fallback);
+        if files.is_empty() {
+            return Vec::new();
+        }
+        info!(
+            "Bootstrap: source discovery found {} candidate file(s) (using {} globs)",
+            files.len(),
+            if user_globs.is_empty() { "default" } else { "configured" }
+        );
+        files
+            .into_iter()
+            .map(|rel| {
+                let abs = self.config.path.join(&rel);
+                let total = runner::count_source_lines(&abs).max(1);
+                runner::FileCoverage {
+                    file: rel,
+                    total_lines: total,
+                    covered_lines: 0,
+                    coverage_pct: 0.0,
+                    uncovered_lines: (1..=(total as u32)).collect(),
+                    total_branches: 0,
+                    covered_branches: 0,
+                    branch_coverage_pct: 100.0,
+                    uncovered_branch_lines: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
     fn run_coverage_and_measure(&self, cov_cmd: &str) -> Option<f64> {
         // Delete the old coverage report so we never read stale data.
         // If the coverage command fails to produce a new report, find_lcov_report_with_hint
@@ -2295,6 +2444,27 @@ impl Orchestrator {
                 continue;
             }
 
+            // Snapshot test file contents BEFORE staging so we can survive the
+            // destructive cleanup (`git clean -fd`) that runs after a failed
+            // batch test. Without this snapshot, the per-file fallback below
+            // would find the files gone and skip every one of them.
+            //
+            // Map: project-relative path -> bytes. Paths that fail to read are
+            // omitted; the fallback will treat them as "not restorable" and skip.
+            let mut file_snapshots: std::collections::HashMap<String, Vec<u8>> =
+                std::collections::HashMap::with_capacity(all_copied_files.len());
+            for rel in &all_copied_files {
+                let abs = self.config.path.join(rel);
+                match std::fs::read(&abs) {
+                    Ok(bytes) => {
+                        file_snapshots.insert(rel.clone(), bytes);
+                    }
+                    Err(e) => {
+                        warn!("Could not snapshot {} for fallback recovery: {}", rel, e);
+                    }
+                }
+            }
+
             // Stage all copied test files in the main tree
             let stage_refs: Vec<&str> = all_copied_files.iter().map(|s| s.as_str()).collect();
             if let Err(e) = git::add_files(&self.config.path, &stage_refs) {
@@ -2343,6 +2513,42 @@ impl Orchestrator {
 
                     let mut committed = false;
                     for attempt in 1..=max_attempts {
+                        // Restore this file's test files from the pre-batch snapshot.
+                        // The batch revert removed them via `git clean -fd`, so they
+                        // must be rewritten to disk before `git add` can find them.
+                        // On the FIRST attempt only — subsequent attempts use AI-regenerated
+                        // files that are already on disk.
+                        if attempt == 1 {
+                            let mut restore_failed = false;
+                            for rel in copied {
+                                let Some(bytes) = file_snapshots.get(rel) else {
+                                    warn!(
+                                        "No snapshot for {} (file was not readable pre-batch) — skipping",
+                                        rel
+                                    );
+                                    restore_failed = true;
+                                    break;
+                                };
+                                let abs = self.config.path.join(rel);
+                                if let Some(parent) = abs.parent() {
+                                    if let Err(e) = std::fs::create_dir_all(parent) {
+                                        warn!("Could not recreate parent dir for {}: {} — skipping", rel, e);
+                                        restore_failed = true;
+                                        break;
+                                    }
+                                }
+                                if let Err(e) = std::fs::write(&abs, bytes) {
+                                    warn!("Could not restore {} from snapshot: {} — skipping", rel, e);
+                                    restore_failed = true;
+                                    break;
+                                }
+                            }
+                            if restore_failed {
+                                let _ = git::revert_changes(&self.config.path);
+                                break;
+                            }
+                        }
+
                         // Stage this file's test files
                         let refs: Vec<&str> = copied.iter().map(|s| s.as_str()).collect();
                         if git::add_files(&self.config.path, &refs).is_err() {
