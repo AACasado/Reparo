@@ -8,6 +8,20 @@ use anyhow::Result;
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// Match `pattern` against `path` with strict `/`-separator semantics.
+/// Without this, glob's default options allow `*` to cross path segments
+/// (e.g. `foo/*.java` would also match `foo/bar/Baz.java`), which is
+/// incorrect for `coverage_exclude` patterns that target a single directory.
+fn glob_match_strict(pattern: &str, path: &str) -> bool {
+    glob::Pattern::new(pattern)
+        .map(|p| p.matches_with(path, glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        }))
+        .unwrap_or(false)
+}
+
 impl Orchestrator {
     /// After each file, verifies no source code was modified, then commits the tests.
     pub(super) async fn boost_coverage_to_threshold(&self, test_command: &str) -> Result<()> {
@@ -220,7 +234,7 @@ impl Orchestrator {
                 // Skip files matching user-configured exclusion patterns
                 if !self.config.coverage_exclude.is_empty() {
                     if self.config.coverage_exclude.iter().any(|pat| {
-                        glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+                        glob_match_strict(pat, &fc.file)
                     }) {
                         return false;
                     }
@@ -266,7 +280,7 @@ impl Orchestrator {
             let excluded_count = file_coverages.iter()
                 .filter(|fc| {
                     self.config.coverage_exclude.iter().any(|pat| {
-                        glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+                        glob_match_strict(pat, &fc.file)
                     })
                 })
                 .count();
@@ -623,7 +637,7 @@ impl Orchestrator {
                         && fc.coverage_pct < self.config.min_file_coverage
                         && fc.total_lines > fc.covered_lines
                         && !self.config.coverage_exclude.iter().any(|pat| {
-                            glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+                            glob_match_strict(pat, &fc.file)
                         })
                 })
                 .collect();
@@ -684,7 +698,7 @@ impl Orchestrator {
                         && fc.coverage_pct < 100.0
                         && fc.total_lines > fc.covered_lines
                         && !self.config.coverage_exclude.iter().any(|pat| {
-                            glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+                            glob_match_strict(pat, &fc.file)
                         })
                         && resolve_source_file(&self.config.path, &fc.file).exists()
                 })
@@ -854,7 +868,7 @@ impl Orchestrator {
         // Skip files matching user-configured exclusion patterns (safety net)
         if !self.config.coverage_exclude.is_empty() {
             if self.config.coverage_exclude.iter().any(|pat| {
-                glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+                glob_match_strict(pat, &fc.file)
             }) {
                 info!("Skipping excluded file: {}", fc.file);
                 return Ok(None);
@@ -2895,7 +2909,7 @@ pub(crate) fn generate_tests_in_worktree(
     // Skip excluded files
     if !ctx.coverage_exclude.is_empty() {
         if ctx.coverage_exclude.iter().any(|pat| {
-            glob::Pattern::new(pat).map(|p| p.matches(&fc.file)).unwrap_or(false)
+            glob_match_strict(pat, &fc.file)
         }) {
             info!("[wt] Skipping excluded file: {}", fc.file);
             return Ok(None);
